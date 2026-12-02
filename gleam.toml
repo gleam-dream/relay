@@ -20,7 +20,7 @@ gleam_erlang = ">= 1.0.0 and < 2.0.0"
 gleam_otp = ">= 1.0.0 and < 2.0.0"
 gleam_time = ">= 1.11.0 and < 2.0.0"
 json_blueprint = ">= 3.0.0 and < 4.0.0"
-sinal = ">= 0.2.0 and < 0.3.0"
+sinal = ">= 0.2.0 and < 0.4.0"
 http_gun = ">= 0.4.0 and < 0.5.0"
 # Streaming uses mist's public `chunked` API. Two optional helpers in
 # relay_ffi.erl read mist's `Connection` record (body, socket, transport,

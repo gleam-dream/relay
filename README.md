@@ -41,8 +41,8 @@ Add Relay and JSON Blueprint from Hex; add Sinal or HTTP Gun directly when your 
 gleam add relay json_blueprint@3
 ```
 
-Relay 0.3 requires JSON Blueprint 3.x (`>= 3.0.0 and < 4.0.0`), Sinal 0.2
-(`>= 0.2.0 and < 0.3.0`) and HTTP Gun 0.4 (`>= 0.4.0 and < 0.5.0`).
+Relay 0.3 requires JSON Blueprint 3.x (`>= 3.0.0 and < 4.0.0`), Sinal 0.2 or
+0.3 (`>= 0.2.0 and < 0.4.0`) and HTTP Gun 0.4 (`>= 0.4.0 and < 0.5.0`).
 
 Use Gleam `>= 1.18.0` with the Erlang target. Commit `gleam.toml` and
 `manifest.toml` so builds use the same resolved versions.
