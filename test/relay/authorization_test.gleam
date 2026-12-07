@@ -283,6 +283,79 @@ pub fn resource_metadata_lists_servers_scopes_and_methods_test() {
   )
 }
 
+pub fn resource_metadata_lists_required_then_advertised_scopes_once_test() {
+  let protection =
+    authorization.protection(resource(), [scope("tools:read"), scope("mcp")])
+    |> authorization.with_advertised_scopes([
+      scope("offline_access"),
+      scope("tools:read"),
+      scope("offline_access"),
+      scope("profile"),
+    ])
+  authorization.scopes_supported(protection)
+  |> should.equal([
+    scope("tools:read"),
+    scope("mcp"),
+    scope("offline_access"),
+    scope("profile"),
+  ])
+  authorization.required_scopes(protection)
+  |> should.equal([scope("tools:read"), scope("mcp")])
+  authorization.resource_metadata(protection)
+  |> json.to_string
+  |> should.equal(
+    "{\"resource\":\"https://relay.example/mcp\",\"authorization_servers\":[],\"scopes_supported\":[\"tools:read\",\"mcp\",\"offline_access\",\"profile\"],\"bearer_methods_supported\":[\"header\"]}",
+  )
+}
+
+pub fn advertised_scopes_replace_earlier_ones_test() {
+  authorization.protection(resource(), [])
+  |> authorization.with_advertised_scopes([scope("profile")])
+  |> authorization.with_advertised_scopes([scope("offline_access")])
+  |> authorization.scopes_supported
+  |> should.equal([scope("offline_access")])
+}
+
+pub fn advertised_scopes_are_not_required_for_admission_test() {
+  let protection =
+    authorization.protection(resource(), [scope("tools:read")])
+    |> authorization.with_advertised_scopes([scope("offline_access")])
+  let without_advertised =
+    fixed_verifier(
+      authorization.attestation("principal", [resource_raw], ["tools:read"]),
+    )
+  let assert Ok(grant) =
+    admit(without_advertised, token("opaque-token"), protection)
+  authorization.grant_scopes(grant) |> should.equal([scope("tools:read")])
+
+  let without_required =
+    fixed_verifier(
+      authorization.attestation("principal", [resource_raw], ["offline_access"]),
+    )
+  admit(without_required, token("opaque-token"), protection)
+  |> should.equal(
+    Error(authorization.MissingEndpointScope(scope("tools:read"))),
+  )
+}
+
+pub fn insufficient_scope_challenge_names_only_required_scopes_test() {
+  let protection =
+    authorization.protection(resource(), [scope("tools:read")])
+    |> authorization.with_advertised_scopes([scope("offline_access")])
+  authorization.challenge(
+    protection,
+    authorization.MissingEndpointScope(scope("tools:read")),
+  )
+  |> should.equal(authorization.Challenge(
+    403,
+    Some(
+      "Bearer error=\"insufficient_scope\", scope=\"tools:read\", resource_metadata=\""
+      <> metadata_raw
+      <> "\"",
+    ),
+  ))
+}
+
 // --- the protected HTTP endpoint ----------------------------------------------
 
 fn no_input() -> codec.Codec(Nil) {

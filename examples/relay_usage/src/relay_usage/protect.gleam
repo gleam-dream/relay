@@ -4,8 +4,14 @@
 //// RFC 9728 metadata document. Relay never parses tokens: the verifier owns
 //// signatures, expiry and issuers.
 ////
+//// The metadata's `scopes_supported` lists the required scopes and any
+//// scope advertised with `with_advertised_scopes`, such as `offline_access`
+//// so a client asks the authorization server for a refresh token. Only the
+//// required scopes are checked on each request.
+////
 //// Run: `gleam run -m relay_usage/protect`
 
+import gleam/http as gleam_http
 import gleam/http/request
 import gleam/http/response
 import gleam/io
@@ -31,8 +37,10 @@ pub fn protect(
   let assert Ok(resource) =
     authorization.protected_resource("https://mcp.example.com/mcp")
   let assert Ok(reports) = authorization.scope("reports")
+  let assert Ok(offline_access) = authorization.scope("offline_access")
   let protection =
     authorization.protection(resource, [reports])
+    |> authorization.with_advertised_scopes([offline_access])
     |> authorization.with_authorization_servers(["https://login.example.com"])
   // snips-start: protect
   let verifier = {
@@ -91,6 +99,20 @@ pub fn run() -> Nil {
     http.handle(mcp, request.set_header(call, "authorization", "Bearer good"))
   let assert 200 = granted.status
   let assert True = string.contains(testing.body_text(granted), "ada")
+  // The metadata advertises `offline_access`, which the token above lacks.
+  let metadata =
+    http.handle(
+      mcp,
+      call
+        |> request.set_method(gleam_http.Get)
+        |> request.set_path("/.well-known/oauth-protected-resource/mcp"),
+    )
+  let assert 200 = metadata.status
+  let assert True =
+    string.contains(
+      testing.body_text(metadata),
+      "\"scopes_supported\":[\"reports\",\"offline_access\"]",
+    )
   http.stop(mcp)
 
   // A verifier that checks the audience itself reports a token issued for

@@ -11,7 +11,7 @@
   (slug: "term-request-owner", title: [Request owner], body: [The Relay coordinator holding dispatch, deadline, and cleanup authority for one admitted HTTP request. Its managed worker carries the callback process lifetime through the exchange. _Avoid_: callback worker — omits execution and cleanup ownership.]),
   (slug: "term-grant", title: [Grant], body: [An admitted principal, exact protected resource, and actual attested scopes accepted by Relay's resource-server policy.]),
   (slug: "term-attestation", title: [Attestation], body: [A configured verifier's assertion about a token's principal, audiences, and scopes. Construction is not proof of cryptographic verification.]),
-  (slug: "term-protection", title: [Protection], body: [The configured resource and endpoint scopes against which an attestation is admitted, together with authorization-server metadata.]),
+  (slug: "term-protection", title: [Protection], body: [The configured resource and endpoint scopes against which an attestation is admitted, together with the further scopes and the authorization servers its metadata advertises.]),
   (slug: "term-context", title: [Application context], body: [The caller-owned native value supplied to listing policy and handler invocation for one request.]),
   (slug: "term-correlation", title: [Correlation], body: [A Sinal value joining observations across a request and its downstream work. A carried value is untrusted telemetry rather than identity.]),
   (slug: "term-idempotency-key", title: [Idempotency key], body: [An optional client assertion that repeated requests refer to one logical operation. The application determines identity using the authenticated principal and key.]),
