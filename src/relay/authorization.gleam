@@ -133,11 +133,13 @@ pub fn scope_name(scope: Scope) -> String {
 // --- protection --------------------------------------------------------------
 
 /// What an endpoint requires: the resource, the scopes every request
-/// needs, and the authorization servers its metadata names.
+/// needs, the further scopes its metadata advertises, and the authorization
+/// servers its metadata names.
 pub opaque type Protection {
   Protection(
     resource: ProtectedResource,
     required_scopes: List(Scope),
+    advertised_scopes: List(Scope),
     authorization_servers: List(String),
   )
 }
@@ -147,7 +149,20 @@ pub fn protection(
   resource: ProtectedResource,
   required_scopes: List(Scope),
 ) -> Protection {
-  Protection(resource, required_scopes, [])
+  Protection(resource, required_scopes, [], [])
+}
+
+/// Advertises scopes a client may request without requiring them, such as
+/// `offline_access` so the authorization server issues a refresh token.
+/// `resource_metadata` lists them in `scopes_supported` after the required
+/// scopes; `admit` does not check them, and an `insufficient_scope`
+/// challenge names only the required scopes. Replaces scopes advertised
+/// earlier.
+pub fn with_advertised_scopes(
+  protection: Protection,
+  scopes: List(Scope),
+) -> Protection {
+  Protection(..protection, advertised_scopes: scopes)
 }
 
 /// Names the authorization servers, by issuer URI, that issue tokens for
@@ -167,6 +182,13 @@ pub fn protected(protection: Protection) -> ProtectedResource {
 /// The scopes every request needs.
 pub fn required_scopes(protection: Protection) -> List(Scope) {
   protection.required_scopes
+}
+
+/// The scopes the metadata's `scopes_supported` lists: the required scopes,
+/// then the advertised ones, each once, in the order first configured.
+pub fn scopes_supported(protection: Protection) -> List(Scope) {
+  list.append(protection.required_scopes, protection.advertised_scopes)
+  |> list.unique
 }
 
 // --- verification ------------------------------------------------------------
@@ -369,7 +391,9 @@ pub type Challenge {
 /// server. A missing token answers 401 without an error code, an invalid
 /// token or wrong resource 401 `invalid_token`, a missing scope 403
 /// `insufficient_scope` with the required scopes, and an unavailable
-/// verifier 503 without a challenge.
+/// verifier 503 without a challenge. The `scope` parameter names only the
+/// required scopes, the ones access needs (RFC 6750 section 3), never the
+/// scopes `with_advertised_scopes` adds.
 pub fn challenge(protection: Protection, error: AdmissionError) -> Challenge {
   let metadata = "resource_metadata=\"" <> metadata_url(protection) <> "\""
   case error {
@@ -439,8 +463,8 @@ pub fn metadata_url(protection: Protection) -> String {
 }
 
 /// The RFC 9728 protected-resource metadata document: the resource, its
-/// authorization servers, the scopes it requires and the header bearer
-/// method.
+/// authorization servers, its `scopes_supported` (the required scopes, then
+/// the advertised ones) and the header bearer method.
 pub fn resource_metadata(protection: Protection) -> json.Json {
   json.object([
     #("resource", json.string(resource_uri(protection.resource))),
@@ -450,7 +474,7 @@ pub fn resource_metadata(protection: Protection) -> json.Json {
     ),
     #(
       "scopes_supported",
-      json.array(protection.required_scopes, fn(scope) {
+      json.array(scopes_supported(protection), fn(scope) {
         json.string(scope_name(scope))
       }),
     ),
