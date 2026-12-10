@@ -1268,13 +1268,14 @@ pub fn a_crashed_request_frees_its_callers_place_test() {
   let handler =
     caller_endpoint(entered)
     |> http.with_max_concurrent_requests_per(1, fn(caller) { caller })
+    |> http.with_cancellation_grace(duration.milliseconds(50))
     |> mounted
   let #(pid, _, _) = hold_call(handler, "a", entered)
   http.handle(handler, as_caller(list_call(), "a")).status
   |> should.equal(429)
 
   process.kill(pid)
-  served_eventually(handler, "a", 50) |> should.be_true
+  served_eventually(handler, "a", 250) |> should.be_true
 }
 
 fn served_eventually(
@@ -1322,6 +1323,55 @@ pub fn the_endpoint_cap_answers_503_before_the_per_caller_limit_test() {
   http.handle(handler, as_caller(list_call(), "b")).status
   |> should.equal(503)
   process.send(release, Nil)
+}
+
+fn connect_as(
+  listener: http.Handler(context),
+  caller: String,
+) -> client.Client {
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) =
+    config
+    |> client.with_headers(fn() { [#("x-caller", caller)] })
+    |> client.connect
+  peer
+}
+
+pub fn a_caller_at_its_listen_stream_limit_gets_429_test() {
+  let listener =
+    http.new_with_context(server.new([echo_tool()]), fn(request) {
+      Ok(result.unwrap(request.get_header(request, "x-caller"), "anonymous"))
+    })
+    |> http.with_max_concurrent_requests_per(1, fn(caller) { caller })
+    |> http.with_max_listen_streams_per(1, fn(caller) { caller })
+    |> http.with_sse_keepalive(duration.milliseconds(20))
+    |> started
+  let a = connect_as(listener, "a")
+  let b = connect_as(listener, "b")
+  let #(rejected, attachment) = observe_rejections()
+  let assert Ok(first) = client.listen(a, [subscriptions.ToolsListChanged])
+
+  let assert Error(client.HttpStatus(429, _)) =
+    client.listen(a, [subscriptions.ToolsListChanged]) |> reason_support.of
+  let meta = receive_rejection(rejected, telemetry.CallerBusy)
+  meta.status |> should.equal(429)
+  let assert Ok(Nil) = sinal.detach(attachment)
+
+  // Another caller opens its own stream.
+  let assert Ok(other) = client.listen(b, [subscriptions.ToolsListChanged])
+
+  // An open stream takes no place from the caller's request limit.
+  let assert Ok(client.Succeeded("still served", _)) =
+    client.call(a, echo_definition(), "still served")
+
+  client.close_subscription(first)
+  client.close_subscription(other)
+  client.close(a)
+  client.close(b)
+  http.stop(listener)
 }
 
 fn listen_eventually(

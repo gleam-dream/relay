@@ -46,6 +46,7 @@
 //// | concurrent requests | 1,024, then 503 | `with_max_concurrent_requests` |
 //// | concurrent requests of one caller | unlimited; beyond a set limit 429 | `with_max_concurrent_requests_per` |
 //// | concurrent `subscriptions/listen` streams | 64, then 503 | `with_max_listen_streams` |
+//// | `subscriptions/listen` streams of one caller | unlimited; beyond a set limit 429 | `with_max_listen_streams_per` |
 //// | JSON nesting depth | 64 | `with_max_json_depth` |
 //// | request correlation | the client's `x-correlation-id`, else fresh | `with_correlation` |
 ////
@@ -132,8 +133,8 @@ fn monotonic_ms() -> Int
 
 // --- configuration -----------------------------------------------------------
 
-// A per-caller limit: how many requests one key may have in flight, and how
-// the key comes from an admitted request's context.
+// A per-caller limit: how many requests (or listen streams) one key may have
+// open, and how the key comes from an admitted request's context.
 type PerKey(context) {
   PerKey(limit: Int, key: fn(context) -> String)
 }
@@ -166,6 +167,7 @@ pub opaque type Config(context) {
     allowed_origins: Option(List(String)),
     max_concurrent_requests: Int,
     per_key: Option(PerKey(context)),
+    per_key_streams: Option(PerKey(context)),
     max_listen_streams: Int,
     max_json_depth: Int,
     correlation: fn(Request(BitArray)) -> Option(Correlation),
@@ -202,6 +204,7 @@ pub fn new_with_context(
     allowed_origins: None,
     max_concurrent_requests: 1024,
     per_key: None,
+    per_key_streams: None,
     max_listen_streams: 64,
     max_json_depth: 64,
     correlation: fn(_) { None },
@@ -403,15 +406,32 @@ pub fn with_max_concurrent_requests(
 /// `with_max_concurrent_requests`, which is checked first and remains the
 /// backstop for the whole endpoint. A request counts from the moment its
 /// context is built until it settles or its owner dies. A
-/// `subscriptions/listen` stream counts for as long as it is open, besides
-/// its place under `with_max_listen_streams`. By default no caller is
-/// limited. `count` must be positive.
+/// `subscriptions/listen` stream is not counted here, however long it stays
+/// open; limit those with `with_max_listen_streams_per`. By default no
+/// caller is limited. `count` must be positive.
 pub fn with_max_concurrent_requests_per(
   config: Config(context),
   count: Int,
   key: fn(context) -> String,
 ) -> Config(context) {
   Config(..config, per_key: Some(PerKey(count, key)))
+}
+
+/// How many `subscriptions/listen` streams one caller may have open; beyond
+/// it the endpoint answers 429 with `retry-after: 1` and emits a
+/// `telemetry.CallerBusy` rejection. `key` names the caller as in
+/// `with_max_concurrent_requests_per`, and the same ordering holds: the
+/// endpoint-wide `with_max_concurrent_requests` and `with_max_listen_streams`
+/// answer 503 first. A stream's place is freed when it closes or its owner
+/// dies. Streams have their own limit so that long-lived streams do not use
+/// up a caller's places for ordinary calls. By default no caller is limited.
+/// `count` must be positive.
+pub fn with_max_listen_streams_per(
+  config: Config(context),
+  count: Int,
+  key: fn(context) -> String,
+) -> Config(context) {
+  Config(..config, per_key_streams: Some(PerKey(count, key)))
 }
 
 /// How many `subscriptions/listen` streams may be open; beyond it the
@@ -465,6 +485,7 @@ pub type ConfigField {
   AllowedHosts
   MaxConcurrentRequests
   MaxConcurrentRequestsPerKey
+  MaxListenStreamsPerKey
   MaxListenStreams
   MaxJsonDepth
 }
@@ -511,6 +532,7 @@ fn field_name(field: ConfigField) -> String {
     AllowedHosts -> "allowed_hosts"
     MaxConcurrentRequests -> "max_concurrent_requests"
     MaxConcurrentRequestsPerKey -> "max_concurrent_requests_per"
+    MaxListenStreamsPerKey -> "max_listen_streams_per"
     MaxListenStreams -> "max_listen_streams"
     MaxJsonDepth -> "max_json_depth"
   }
@@ -578,6 +600,10 @@ fn validate_limits(config: Config(context)) -> Result(Nil, StartError) {
     Some(PerKey(limit, _)) -> positive(limit, MaxConcurrentRequestsPerKey)
     None -> Ok(Nil)
   })
+  use _ <- result.try(case config.per_key_streams {
+    Some(PerKey(limit, _)) -> positive(limit, MaxListenStreamsPerKey)
+    None -> Ok(Nil)
+  })
   use _ <- result.try(positive(config.max_listen_streams, MaxListenStreams))
   use _ <- result.try(positive(config.max_json_depth, MaxJsonDepth))
   case config.allowed_hosts {
@@ -630,7 +656,12 @@ pub opaque type Message(context) {
     reply: Subject(Result(Lease(context), Refusal)),
   )
   RequestSettled(slot: Int, reply: Subject(Nil))
-  ClaimKey(slot: Int, key: String, reply: Subject(Bool))
+  ClaimKey(
+    slot: Int,
+    request_key: Option(String),
+    stream_key: Option(String),
+    reply: Subject(Bool),
+  )
   AddStream(slot: Int, runtime: runtime.Runtime(context), generation: Int)
   OwnerDown(down: process.Down)
   NotifyStreams(notification: Notification)
@@ -679,6 +710,7 @@ type Hub(context) {
     requests: Int,
     // Live requests per caller key; a key at zero is removed.
     keys: Dict(String, Int),
+    stream_keys: Dict(String, Int),
     streams: Int,
     port: Option(Int),
     listener: Option(Pid),
@@ -713,6 +745,7 @@ fn hub_builder(
           slots: dict.new(),
           requests: 0,
           keys: dict.new(),
+          stream_keys: dict.new(),
           streams: 0,
           port: None,
           listener: None,
@@ -912,34 +945,52 @@ fn handle_hub(
         }
       }
     }
-    ClaimKey(slot, key, reply) ->
-      case dict.get(hub.slots, slot), hub.config.per_key {
-        Ok(entry), Some(PerKey(limit: limit, ..)) -> {
-          let live = result.unwrap(dict.get(hub.keys, key), 0)
-          case live >= limit {
-            True -> {
-              process.send(reply, False)
-              actor.continue(hub)
-            }
-            False -> {
-              process.send(reply, True)
-              actor.continue(
-                Hub(
-                  ..hub,
-                  slots: dict.insert(
-                    hub.slots,
-                    slot,
-                    Slot(..entry, key: Some(key)),
-                  ),
-                  keys: dict.insert(hub.keys, key, live + 1),
-                ),
-              )
-            }
-          }
-        }
-        _, _ -> {
+    ClaimKey(slot, request_key, stream_key, reply) ->
+      case dict.get(hub.slots, slot) {
+        Error(Nil) -> {
           process.send(reply, True)
           actor.continue(hub)
+        }
+        Ok(entry) -> {
+          // A stream counts against the stream limit only, a call against
+          // the request limit only.
+          let #(key, limit, live_keys) = case entry.stream {
+            True -> #(
+              stream_key,
+              option.map(hub.config.per_key_streams, fn(p) { p.limit }),
+              hub.stream_keys,
+            )
+            False -> #(
+              request_key,
+              option.map(hub.config.per_key, fn(p) { p.limit }),
+              hub.keys,
+            )
+          }
+          case key, limit {
+            Some(key), Some(limit) -> {
+              let live = result.unwrap(dict.get(live_keys, key), 0)
+              case live >= limit {
+                True -> {
+                  process.send(reply, False)
+                  actor.continue(hub)
+                }
+                False -> {
+                  process.send(reply, True)
+                  let live_keys = dict.insert(live_keys, key, live + 1)
+                  let slots =
+                    dict.insert(hub.slots, slot, Slot(..entry, key: Some(key)))
+                  actor.continue(case entry.stream {
+                    True -> Hub(..hub, slots: slots, stream_keys: live_keys)
+                    False -> Hub(..hub, slots: slots, keys: live_keys)
+                  })
+                }
+              }
+            }
+            _, _ -> {
+              process.send(reply, True)
+              actor.continue(hub)
+            }
+          }
         }
       }
     RequestSettled(slot, reply) -> {
@@ -1061,6 +1112,20 @@ fn each_stream(
   })
 }
 
+fn release_key(
+  keys: Dict(String, Int),
+  key: Option(String),
+) -> Dict(String, Int) {
+  case key {
+    None -> keys
+    Some(key) ->
+      case dict.get(keys, key) {
+        Ok(live) if live > 1 -> dict.insert(keys, key, live - 1)
+        _ -> dict.delete(keys, key)
+      }
+  }
+}
+
 fn release_slot(hub: Hub(context), slot: Int) -> Hub(context) {
   case dict.get(hub.slots, slot) {
     Error(Nil) -> hub
@@ -1069,13 +1134,13 @@ fn release_slot(hub: Hub(context), slot: Int) -> Hub(context) {
         ..hub,
         slots: dict.delete(hub.slots, slot),
         requests: int.max(0, hub.requests - 1),
-        keys: case entry.key {
-          None -> hub.keys
-          Some(key) ->
-            case dict.get(hub.keys, key) {
-              Ok(live) if live > 1 -> dict.insert(hub.keys, key, live - 1)
-              _ -> dict.delete(hub.keys, key)
-            }
+        keys: case entry.stream {
+          True -> hub.keys
+          False -> release_key(hub.keys, entry.key)
+        },
+        stream_keys: case entry.stream {
+          True -> release_key(hub.stream_keys, entry.key)
+          False -> hub.stream_keys
         },
         streams: case entry.stream {
           True -> int.max(0, hub.streams - 1)
@@ -1383,11 +1448,17 @@ fn claim_caller(
   config: Config(context),
   context: context,
 ) -> Bool {
-  case config.per_key {
-    None -> True
-    Some(PerKey(key: key, ..)) -> {
+  case config.per_key, config.per_key_streams {
+    None, None -> True
+    per_key, per_stream -> {
+      let key_of = fn(limit) {
+        option.map(limit, fn(p: PerKey(context)) { p.key(context) })
+      }
       let reply = process.new_subject()
-      process.send(handler.subject, ClaimKey(lease.slot, key(context), reply))
+      process.send(
+        handler.subject,
+        ClaimKey(lease.slot, key_of(per_key), key_of(per_stream), reply),
+      )
       // An endpoint that cannot answer in time refuses rather than admits.
       process.receive(reply, hub_timeout) == Ok(True)
     }
