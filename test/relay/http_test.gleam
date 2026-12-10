@@ -1185,6 +1185,200 @@ pub fn requests_beyond_the_concurrency_cap_get_503_test() {
   later.status |> should.equal(200)
 }
 
+fn caller_endpoint(
+  entered: process.Subject(process.Subject(Nil)),
+) -> http.Config(String) {
+  http.new_with_context(server.new([gated_tool(entered)]), fn(request) {
+    Ok(result.unwrap(request.get_header(request, "x-caller"), "anonymous"))
+  })
+}
+
+fn as_caller(
+  request: request.Request(BitArray),
+  caller: String,
+) -> request.Request(BitArray) {
+  request.set_header(request, "x-caller", caller)
+}
+
+fn gated_call() -> request.Request(BitArray) {
+  testing.request("tools/call", [
+    #("name", json.string("gated")),
+    #("arguments", json.object([])),
+  ])
+}
+
+fn list_call() -> request.Request(BitArray) {
+  testing.request("tools/list", [])
+}
+
+fn hold_call(
+  handler: http.Handler(String),
+  caller: String,
+  entered: process.Subject(process.Subject(Nil)),
+) -> #(
+  process.Pid,
+  process.Subject(response.Response(bytes_tree.BytesTree)),
+  process.Subject(Nil),
+) {
+  let results = process.new_subject()
+  let pid =
+    process.spawn_unlinked(fn() {
+      process.send(
+        results,
+        http.handle(handler, as_caller(gated_call(), caller)),
+      )
+    })
+  let assert Ok(release) = process.receive(entered, 1000)
+  #(pid, results, release)
+}
+
+pub fn a_caller_at_its_limit_gets_429_while_another_is_served_test() {
+  let entered = process.new_subject()
+  let handler =
+    caller_endpoint(entered)
+    |> http.with_max_concurrent_requests(2)
+    |> http.with_max_concurrent_requests_per(1, fn(caller) { caller })
+    |> mounted
+  let #(rejected, attachment) = observe_rejections()
+  let #(_, results, release) = hold_call(handler, "a", entered)
+
+  let busy = http.handle(handler, as_caller(list_call(), "a"))
+  busy.status |> should.equal(429)
+  response.get_header(busy, "retry-after") |> should.equal(Ok("1"))
+  testing.body_text(busy)
+  |> should.equal("Too many concurrent requests for this caller")
+  let meta = receive_rejection(rejected, telemetry.CallerBusy)
+  meta.status |> should.equal(429)
+  let assert Ok(Nil) = sinal.detach(attachment)
+
+  // The refusal returned its endpoint slot, and another caller is served.
+  let other = http.handle(handler, as_caller(list_call(), "b"))
+  other.status |> should.equal(200)
+
+  // The caller's place frees when its request completes.
+  process.send(release, Nil)
+  let assert Ok(first) = process.receive(results, 2000)
+  first.status |> should.equal(200)
+  let later = http.handle(handler, as_caller(list_call(), "a"))
+  later.status |> should.equal(200)
+}
+
+pub fn a_crashed_request_frees_its_callers_place_test() {
+  let entered = process.new_subject()
+  let handler =
+    caller_endpoint(entered)
+    |> http.with_max_concurrent_requests_per(1, fn(caller) { caller })
+    |> http.with_cancellation_grace(duration.milliseconds(50))
+    |> mounted
+  let #(pid, _, _) = hold_call(handler, "a", entered)
+  http.handle(handler, as_caller(list_call(), "a")).status
+  |> should.equal(429)
+
+  process.kill(pid)
+  served_eventually(handler, "a", 250) |> should.be_true
+}
+
+fn served_eventually(
+  handler: http.Handler(String),
+  caller: String,
+  attempts: Int,
+) -> Bool {
+  case http.handle(handler, as_caller(list_call(), caller)).status {
+    200 -> True
+    _ ->
+      case attempts <= 0 {
+        True -> False
+        False -> {
+          process.sleep(20)
+          served_eventually(handler, caller, attempts - 1)
+        }
+      }
+  }
+}
+
+pub fn without_a_per_caller_limit_one_caller_may_fill_the_endpoint_test() {
+  let entered = process.new_subject()
+  let handler =
+    caller_endpoint(entered)
+    |> http.with_max_concurrent_requests(2)
+    |> mounted
+  let #(_, _, first) = hold_call(handler, "a", entered)
+  let #(_, _, second) = hold_call(handler, "a", entered)
+  http.handle(handler, as_caller(list_call(), "a")).status
+  |> should.equal(503)
+  process.send(first, Nil)
+  process.send(second, Nil)
+}
+
+pub fn the_endpoint_cap_answers_503_before_the_per_caller_limit_test() {
+  let entered = process.new_subject()
+  let handler =
+    caller_endpoint(entered)
+    |> http.with_max_concurrent_requests(1)
+    |> http.with_max_concurrent_requests_per(1, fn(caller) { caller })
+    |> mounted
+  let #(_, _, release) = hold_call(handler, "a", entered)
+  http.handle(handler, as_caller(list_call(), "a")).status
+  |> should.equal(503)
+  http.handle(handler, as_caller(list_call(), "b")).status
+  |> should.equal(503)
+  process.send(release, Nil)
+}
+
+fn connect_as(
+  listener: http.Handler(context),
+  caller: String,
+) -> client.Client {
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) =
+    config
+    |> client.with_headers(fn() { [#("x-caller", caller)] })
+    |> client.connect
+  peer
+}
+
+pub fn a_caller_at_its_listen_stream_limit_gets_429_test() {
+  let listener =
+    http.new_with_context(server.new([echo_tool()]), fn(request) {
+      Ok(result.unwrap(request.get_header(request, "x-caller"), "anonymous"))
+    })
+    |> http.with_max_concurrent_requests_per(1, fn(caller) { caller })
+    |> http.with_max_listen_streams_per(1, fn(caller) { caller })
+    |> http.with_sse_keepalive(duration.milliseconds(20))
+    |> started
+  let a = connect_as(listener, "a")
+  let b = connect_as(listener, "b")
+  let #(rejected, attachment) = observe_rejections()
+  let assert Ok(first) = client.listen(a, [subscriptions.ToolsListChanged])
+
+  let assert Error(client.HttpStatus(429, _)) =
+    client.listen(a, [subscriptions.ToolsListChanged]) |> reason_support.of
+  let meta = receive_rejection(rejected, telemetry.CallerBusy)
+  meta.status |> should.equal(429)
+  let assert Ok(Nil) = sinal.detach(attachment)
+
+  // Another caller opens its own stream.
+  let assert Ok(other) = client.listen(b, [subscriptions.ToolsListChanged])
+
+  // An open stream takes no place from the caller's request limit.
+  let assert Ok(client.Succeeded("still served", _)) =
+    client.call(a, echo_definition(), "still served")
+
+  // Closing the stream frees the caller's place once the next keepalive
+  // fails, and the caller is admitted again.
+  client.close_subscription(first)
+  let assert Ok(again) = listen_eventually(a, 50)
+
+  client.close_subscription(again)
+  client.close_subscription(other)
+  client.close(a)
+  client.close(b)
+  http.stop(listener)
+}
+
 fn listen_eventually(
   peer: client.Client,
   attempts: Int,

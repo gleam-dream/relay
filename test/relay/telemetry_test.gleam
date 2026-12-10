@@ -224,6 +224,7 @@ pub fn http_and_authorization_observation_test() {
     telemetry.RoutingHeaderMismatch,
     telemetry.TooManyRequests,
     telemetry.TooManyStreams,
+    telemetry.CallerBusy,
     telemetry.Unauthenticated,
   ]
   |> list.each(fn(reason) {

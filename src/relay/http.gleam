@@ -44,7 +44,9 @@
 //// | cancellation grace | 5 s | `with_cancellation_grace` |
 //// | SSE keepalive | 15 s | `with_sse_keepalive` |
 //// | concurrent requests | 1,024, then 503 | `with_max_concurrent_requests` |
+//// | concurrent requests of one caller | unlimited; beyond a set limit 429 | `with_max_concurrent_requests_per` |
 //// | concurrent `subscriptions/listen` streams | 64, then 503 | `with_max_listen_streams` |
+//// | `subscriptions/listen` streams of one caller | unlimited; beyond a set limit 429 | `with_max_listen_streams_per` |
 //// | JSON nesting depth | 64 | `with_max_json_depth` |
 //// | request correlation | the client's `x-correlation-id`, else fresh | `with_correlation` |
 ////
@@ -131,6 +133,12 @@ fn monotonic_ms() -> Int
 
 // --- configuration -----------------------------------------------------------
 
+// A per-caller limit: how many requests (or listen streams) one key may have
+// open, and how the key comes from an admitted request's context.
+type PerKey(context) {
+  PerKey(limit: Int, key: fn(context) -> String)
+}
+
 type ContextSource(context) {
   Plain(build: fn(Request(BitArray)) -> Result(context, Response(BytesTree)))
   Protected(
@@ -158,6 +166,8 @@ pub opaque type Config(context) {
     allowed_hosts: Option(List(String)),
     allowed_origins: Option(List(String)),
     max_concurrent_requests: Int,
+    per_key: Option(PerKey(context)),
+    per_key_streams: Option(PerKey(context)),
     max_listen_streams: Int,
     max_json_depth: Int,
     correlation: fn(Request(BitArray)) -> Option(Correlation),
@@ -193,6 +203,8 @@ pub fn new_with_context(
     allowed_hosts: None,
     allowed_origins: None,
     max_concurrent_requests: 1024,
+    per_key: None,
+    per_key_streams: None,
     max_listen_streams: 64,
     max_json_depth: 64,
     correlation: fn(_) { None },
@@ -382,6 +394,46 @@ pub fn with_max_concurrent_requests(
   Config(..config, max_concurrent_requests: count)
 }
 
+/// How many requests one caller may have in flight; beyond it the endpoint
+/// answers 429 with `retry-after: 1` and emits a `telemetry.CallerBusy`
+/// rejection, so a client can tell "you are too busy" from the 503 of an
+/// endpoint that is full. `key` names the caller from the request's built
+/// context, for `new_protected` typically the `Grant`'s principal; requests
+/// whose key is equal share one limit.
+///
+/// The limit applies after the context is built, so it never sees a request
+/// that failed verification: unauthenticated floods stay bounded by
+/// `with_max_concurrent_requests`, which is checked first and remains the
+/// backstop for the whole endpoint. A request counts from the moment its
+/// context is built until it settles or its owner dies. A
+/// `subscriptions/listen` stream is not counted here, however long it stays
+/// open; limit those with `with_max_listen_streams_per`. By default no
+/// caller is limited. `count` must be positive.
+pub fn with_max_concurrent_requests_per(
+  config: Config(context),
+  count: Int,
+  key: fn(context) -> String,
+) -> Config(context) {
+  Config(..config, per_key: Some(PerKey(count, key)))
+}
+
+/// How many `subscriptions/listen` streams one caller may have open; beyond
+/// it the endpoint answers 429 with `retry-after: 1` and emits a
+/// `telemetry.CallerBusy` rejection. `key` names the caller as in
+/// `with_max_concurrent_requests_per`, and the same ordering holds: the
+/// endpoint-wide `with_max_concurrent_requests` and `with_max_listen_streams`
+/// answer 503 first. A stream's place is freed when it closes or its owner
+/// dies. Streams have their own limit so that long-lived streams do not use
+/// up a caller's places for ordinary calls. By default no caller is limited.
+/// `count` must be positive.
+pub fn with_max_listen_streams_per(
+  config: Config(context),
+  count: Int,
+  key: fn(context) -> String,
+) -> Config(context) {
+  Config(..config, per_key_streams: Some(PerKey(count, key)))
+}
+
 /// How many `subscriptions/listen` streams may be open; beyond it the
 /// endpoint answers 503.
 pub fn with_max_listen_streams(
@@ -432,6 +484,8 @@ pub type ConfigField {
   SseKeepalive
   AllowedHosts
   MaxConcurrentRequests
+  MaxConcurrentRequestsPerKey
+  MaxListenStreamsPerKey
   MaxListenStreams
   MaxJsonDepth
 }
@@ -477,6 +531,8 @@ fn field_name(field: ConfigField) -> String {
     SseKeepalive -> "sse_keepalive"
     AllowedHosts -> "allowed_hosts"
     MaxConcurrentRequests -> "max_concurrent_requests"
+    MaxConcurrentRequestsPerKey -> "max_concurrent_requests_per"
+    MaxListenStreamsPerKey -> "max_listen_streams_per"
     MaxListenStreams -> "max_listen_streams"
     MaxJsonDepth -> "max_json_depth"
   }
@@ -540,6 +596,14 @@ fn validate_limits(config: Config(context)) -> Result(Nil, StartError) {
     config.max_concurrent_requests,
     MaxConcurrentRequests,
   ))
+  use _ <- result.try(case config.per_key {
+    Some(PerKey(limit, _)) -> positive(limit, MaxConcurrentRequestsPerKey)
+    None -> Ok(Nil)
+  })
+  use _ <- result.try(case config.per_key_streams {
+    Some(PerKey(limit, _)) -> positive(limit, MaxListenStreamsPerKey)
+    None -> Ok(Nil)
+  })
   use _ <- result.try(positive(config.max_listen_streams, MaxListenStreams))
   use _ <- result.try(positive(config.max_json_depth, MaxJsonDepth))
   case config.allowed_hosts {
@@ -592,6 +656,12 @@ pub opaque type Message(context) {
     reply: Subject(Result(Lease(context), Refusal)),
   )
   RequestSettled(slot: Int, reply: Subject(Nil))
+  ClaimKey(
+    slot: Int,
+    request_key: Option(String),
+    stream_key: Option(String),
+    reply: Subject(Bool),
+  )
   AddStream(slot: Int, runtime: runtime.Runtime(context), generation: Int)
   OwnerDown(down: process.Down)
   NotifyStreams(notification: Notification)
@@ -623,6 +693,8 @@ type Slot(context) {
     monitor: process.Monitor,
     cancel: fn() -> Nil,
     stream: Bool,
+    // The caller key whose per-caller count this request holds, once claimed.
+    key: Option(String),
     runtime: Option(runtime.Runtime(context)),
     // The registry generation whose snapshot this request leased.
     generation: Int,
@@ -636,6 +708,9 @@ type Hub(context) {
     generation: Int,
     slots: Dict(Int, Slot(context)),
     requests: Int,
+    // Live requests per caller key; a key at zero is removed.
+    keys: Dict(String, Int),
+    stream_keys: Dict(String, Int),
     streams: Int,
     port: Option(Int),
     listener: Option(Pid),
@@ -669,6 +744,8 @@ fn hub_builder(
           generation: 0,
           slots: dict.new(),
           requests: 0,
+          keys: dict.new(),
+          stream_keys: dict.new(),
           streams: 0,
           port: None,
           listener: None,
@@ -855,7 +932,7 @@ fn handle_hub(
               slots: dict.insert(
                 hub.slots,
                 slot,
-                Slot(monitor, cancel, stream, None, hub.generation),
+                Slot(monitor, cancel, stream, None, None, hub.generation),
               ),
               requests: hub.requests + 1,
               streams: hub.streams
@@ -868,6 +945,54 @@ fn handle_hub(
         }
       }
     }
+    ClaimKey(slot, request_key, stream_key, reply) ->
+      case dict.get(hub.slots, slot) {
+        Error(Nil) -> {
+          process.send(reply, True)
+          actor.continue(hub)
+        }
+        Ok(entry) -> {
+          // A stream counts against the stream limit only, a call against
+          // the request limit only.
+          let #(key, limit, live_keys) = case entry.stream {
+            True -> #(
+              stream_key,
+              option.map(hub.config.per_key_streams, fn(p) { p.limit }),
+              hub.stream_keys,
+            )
+            False -> #(
+              request_key,
+              option.map(hub.config.per_key, fn(p) { p.limit }),
+              hub.keys,
+            )
+          }
+          case key, limit {
+            Some(key), Some(limit) -> {
+              let live = result.unwrap(dict.get(live_keys, key), 0)
+              case live >= limit {
+                True -> {
+                  process.send(reply, False)
+                  actor.continue(hub)
+                }
+                False -> {
+                  process.send(reply, True)
+                  let live_keys = dict.insert(live_keys, key, live + 1)
+                  let slots =
+                    dict.insert(hub.slots, slot, Slot(..entry, key: Some(key)))
+                  actor.continue(case entry.stream {
+                    True -> Hub(..hub, slots: slots, stream_keys: live_keys)
+                    False -> Hub(..hub, slots: slots, keys: live_keys)
+                  })
+                }
+              }
+            }
+            _, _ -> {
+              process.send(reply, True)
+              actor.continue(hub)
+            }
+          }
+        }
+      }
     RequestSettled(slot, reply) -> {
       case dict.get(hub.slots, slot) {
         Ok(entry) -> {
@@ -987,6 +1112,20 @@ fn each_stream(
   })
 }
 
+fn release_key(
+  keys: Dict(String, Int),
+  key: Option(String),
+) -> Dict(String, Int) {
+  case key {
+    None -> keys
+    Some(key) ->
+      case dict.get(keys, key) {
+        Ok(live) if live > 1 -> dict.insert(keys, key, live - 1)
+        _ -> dict.delete(keys, key)
+      }
+  }
+}
+
 fn release_slot(hub: Hub(context), slot: Int) -> Hub(context) {
   case dict.get(hub.slots, slot) {
     Error(Nil) -> hub
@@ -995,6 +1134,14 @@ fn release_slot(hub: Hub(context), slot: Int) -> Hub(context) {
         ..hub,
         slots: dict.delete(hub.slots, slot),
         requests: int.max(0, hub.requests - 1),
+        keys: case entry.stream {
+          True -> hub.keys
+          False -> release_key(hub.keys, entry.key)
+        },
+        stream_keys: case entry.stream {
+          True -> release_key(hub.stream_keys, entry.key)
+          False -> hub.stream_keys
+        },
         streams: case entry.stream {
           True -> int.max(0, hub.streams - 1)
           False -> hub.streams
@@ -1249,15 +1396,33 @@ fn serve_leased(
                   case build_context(config, request, correlation) {
                     Error(response) -> http_mist.Buffered(response)
                     Ok(context) ->
-                      dispatch(
-                        handler,
-                        lease,
-                        request,
-                        context,
-                        correlation,
-                        scope,
-                        streaming && accepts_sse,
-                      )
+                      case claim_caller(handler, lease, config, context) {
+                        False -> {
+                          emit.http_rejected(
+                            429,
+                            telemetry.CallerBusy,
+                            correlation,
+                            config.label,
+                          )
+                          http_mist.Buffered(
+                            plain(
+                              429,
+                              "Too many concurrent requests for this caller",
+                            )
+                            |> response.set_header("retry-after", "1"),
+                          )
+                        }
+                        True ->
+                          dispatch(
+                            handler,
+                            lease,
+                            request,
+                            context,
+                            correlation,
+                            scope,
+                            streaming && accepts_sse,
+                          )
+                      }
                   }
               }
           }
@@ -1271,6 +1436,32 @@ fn serve_leased(
           )
           |> map_buffered(response.set_header(_, "allow", "POST"))
       }
+  }
+}
+
+// Takes the caller's place under the per-caller limit, if one is set. The
+// request keeps its endpoint slot either way; refusing it ends the request,
+// which settles that slot like any other early answer.
+fn claim_caller(
+  handler: Handler(context),
+  lease: Lease(context),
+  config: Config(context),
+  context: context,
+) -> Bool {
+  case config.per_key, config.per_key_streams {
+    None, None -> True
+    per_key, per_stream -> {
+      let key_of = fn(limit) {
+        option.map(limit, fn(p: PerKey(context)) { p.key(context) })
+      }
+      let reply = process.new_subject()
+      process.send(
+        handler.subject,
+        ClaimKey(lease.slot, key_of(per_key), key_of(per_stream), reply),
+      )
+      // An endpoint that cannot answer in time refuses rather than admits.
+      process.receive(reply, hub_timeout) == Ok(True)
+    }
   }
 }
 

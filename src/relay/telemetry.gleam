@@ -96,6 +96,8 @@ pub type RejectReason {
   RoutingHeaderMismatch
   TooManyRequests
   TooManyStreams
+  /// One caller is at its `with_max_concurrent_requests_per` limit.
+  CallerBusy
   Unauthenticated
 }
 
@@ -297,6 +299,7 @@ fn reject_reason_name(reason: RejectReason) -> String {
     RoutingHeaderMismatch -> "routing_header_mismatch"
     TooManyRequests -> "too_many_requests"
     TooManyStreams -> "too_many_streams"
+    CallerBusy -> "caller_busy"
     Unauthenticated -> "unauthenticated"
   }
 }
@@ -567,6 +570,7 @@ pub fn http_rejected_event() -> Event(Nil, HttpRejectedMeta) {
           RoutingHeaderMismatch,
           TooManyRequests,
           TooManyStreams,
+          CallerBusy,
           Unauthenticated,
         ],
         reject_reason_name,
