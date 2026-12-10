@@ -1367,7 +1367,12 @@ pub fn a_caller_at_its_listen_stream_limit_gets_429_test() {
   let assert Ok(client.Succeeded("still served", _)) =
     client.call(a, echo_definition(), "still served")
 
+  // Closing the stream frees the caller's place once the next keepalive
+  // fails, and the caller is admitted again.
   client.close_subscription(first)
+  let assert Ok(again) = listen_eventually(a, 50)
+
+  client.close_subscription(again)
   client.close_subscription(other)
   client.close(a)
   client.close(b)
