@@ -284,6 +284,10 @@ pub fn validate_reports_each_invalid_limit_test() {
     ),
     #(http.with_allowed_hosts(base, []), http.AllowedHosts),
     #(http.with_max_concurrent_requests(base, 0), http.MaxConcurrentRequests),
+    #(
+      http.with_max_concurrent_requests_per(base, 0, fn(_) { "" }),
+      http.MaxConcurrentRequestsPerKey,
+    ),
     #(http.with_max_listen_streams(base, 0), http.MaxListenStreams),
     #(http.with_max_json_depth(base, 0), http.MaxJsonDepth),
   ]
