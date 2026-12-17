@@ -38,10 +38,12 @@ Use Relay to expose typed Gleam operations to MCP peers or call an MCP server wi
 Add Relay and JSON Blueprint from Hex; add Sinal or HTTP Gun directly when your application imports their modules or types.
 
 ```sh
-gleam add relay json_blueprint@3
+gleam add relay json_blueprint@4
 ```
 
-Relay 0.3 requires JSON Blueprint 3.x (`>= 3.0.0 and < 4.0.0`), Sinal 0.2
+Releases after Relay 0.4 require JSON Blueprint 4.x (`>= 4.0.0 and < 5.0.0`);
+Relay 0.3 and 0.4 require JSON Blueprint 3.x (`>= 3.0.0 and < 4.0.0`).
+Relay 0.3 requires Sinal 0.2
 (`>= 0.2.0 and < 0.3.0`) and HTTP Gun 0.4 (`>= 0.4.0 and < 0.5.0`). From Relay
 0.3.1 it also accepts Sinal 0.3 (`>= 0.2.0 and < 0.4.0`); an application on
 Sinal 0.3 also needs HTTP Gun 0.4.1 or later, because HTTP Gun 0.4.0 requires
