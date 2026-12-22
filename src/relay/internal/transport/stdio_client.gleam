@@ -25,10 +25,12 @@ import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
 import gleam/set.{type Set}
+import http_gun/cancellation.{type Token}
 import relay/internal/stdio_frames.{
   type Framer, Frame, FrameOversized, InvalidTrailingBytes, feed_framer,
   new_framer,
 }
+import relay/internal/wait
 
 const max_buffered_frames = 256
 
@@ -61,7 +63,7 @@ pub type Failure {
 }
 
 pub opaque type Client {
-  Client(subject: Subject(Message))
+  Client(subject: Subject(Message), owner: Pid)
 }
 
 type Message {
@@ -173,10 +175,13 @@ pub fn connect(
   case started {
     Error(_) -> Error(Nil)
     Ok(started) -> {
-      let client = Client(started.data)
+      let client = Client(started.data, started.pid)
       let reply = process.new_subject()
-      process.send(started.data, OpenPort(command, reply))
-      case process.receive(reply, timeout_ms + 1000) {
+      let limit = answered_by(monotonic_ms() + timeout_ms, None)
+      let opened = fn() {
+        process.send(client.subject, OpenPort(command, reply))
+      }
+      case wait.for(reply, from: client.owner, limit: limit, sending: opened) {
         Ok(Ok(Nil)) -> Ok(client)
         _ -> {
           close(client)
@@ -187,59 +192,61 @@ pub fn connect(
   }
 }
 
-/// Writes one frame and waits for its response. `cancelled` is polled while
-/// waiting; when it turns true the child receives `notifications/cancelled`.
+/// Writes one frame and waits for its response. When `cancellation` ends the
+/// wait, the child receives `notifications/cancelled`.
 pub fn request(
   client: Client,
   bytes: BitArray,
   id: String,
-  timeout_ms: Int,
-  max_bytes: Int,
-  max_pending: Int,
-  cancelled: fn() -> Bool,
+  until deadline: Int,
+  cancellation cancellation: Option(Token),
+  max_bytes max_bytes: Int,
+  max_pending max_pending: Int,
 ) -> Result(BitArray, Failure) {
-  let Client(subject) = client
-  let busy = case process.subject_owner(subject) {
-    Ok(owner) -> mailbox_size(owner) >= max_pending
-    Error(Nil) -> False
-  }
-  case busy, cancelled() {
+  let limit = answered_by(deadline, cancellation)
+  let busy = mailbox_size(client.owner) >= max_pending
+  case busy, wait.ended(limit) {
     True, _ -> Error(Busy(max_pending))
-    _, True -> Error(Cancelled)
-    False, False -> {
-      let reply = process.new_subject()
-      let deadline = monotonic_ms() + timeout_ms
-      process.send(subject, Request(bytes, id, deadline, max_pending, reply))
-      await_reply(subject, reply, id, deadline + 1000, cancelled)
+    False, Some(wait.Cancelled) -> Error(Cancelled)
+    False, _ ->
+      ask(client, id, limit, Request(bytes, id, deadline, max_pending, _))
       |> result.try(within(_, max_bytes))
-    }
   }
 }
 
-const poll_ms = 50
+// The owner ends every wait at the deadline itself, because only it knows
+// whether the frame was written. This long after it, the owner is busy with
+// another exchange and the caller stops waiting.
+const settle_ms = 1000
 
-fn await_reply(
-  subject: Subject(Message),
-  reply: Subject(Result(BitArray, Failure)),
+fn answered_by(deadline: Int, cancellation: Option(Token)) -> wait.Limit {
+  wait.Limit(Some(deadline + settle_ms), cancellation)
+}
+
+// Sends one command of exchange `id` and waits for its answer. A cancelled
+// caller gives the exchange up, and the owner's last word still counts: an
+// answer that was already there, or that nothing was written.
+fn ask(
+  client: Client,
   id: String,
-  deadline: Int,
-  cancelled: fn() -> Bool,
-) -> Result(BitArray, Failure) {
-  case process.receive(reply, poll_ms) {
-    Ok(result) -> result
-    Error(Nil) ->
-      case cancelled(), monotonic_ms() > deadline {
-        True, _ -> {
-          process.send(subject, GiveUp(id))
-          case process.receive(reply, 1000) {
-            Ok(Ok(frame)) -> Ok(frame)
-            Ok(Error(CancelledUnsent)) -> Error(CancelledUnsent)
-            _ -> Error(Cancelled)
-          }
-        }
-        False, True -> Error(TimedOut)
-        False, False -> await_reply(subject, reply, id, deadline, cancelled)
+  limit: wait.Limit,
+  message: fn(Subject(Result(a, Failure))) -> Message,
+) -> Result(a, Failure) {
+  let reply = process.new_subject()
+  let send = fn(message) { fn() { process.send(client.subject, message) } }
+  case wait.for(reply, client.owner, limit, send(message(reply))) {
+    Ok(answer) -> answer
+    Error(wait.NotRunning) -> Error(NotRunning)
+    Error(wait.Stopped) -> Error(Exited)
+    Error(wait.Expired) -> Error(TimedOut)
+    Error(wait.Cancelled) -> {
+      let limit = answered_by(monotonic_ms(), None)
+      case wait.for(reply, client.owner, limit, send(GiveUp(id))) {
+        Ok(Ok(answer)) -> Ok(answer)
+        Ok(Error(CancelledUnsent)) -> Error(CancelledUnsent)
+        _ -> Error(Cancelled)
       }
+    }
   }
 }
 
@@ -251,74 +258,53 @@ fn within(frame: BitArray, max_bytes: Int) -> Result(BitArray, Failure) {
 }
 
 /// Opens a `subscriptions/listen` exchange and returns its acknowledgement.
+/// `cancellation` ends the wait and the stream.
 pub fn subscribe(
   client: Client,
   bytes: BitArray,
   id: String,
-  timeout_ms: Int,
-  max_bytes: Int,
+  until deadline: Int,
+  cancellation cancellation: Option(Token),
+  max_bytes max_bytes: Int,
 ) -> Result(BitArray, Failure) {
-  let Client(subject) = client
-  let reply = process.new_subject()
-  process.send(
-    subject,
-    Subscribe(bytes, id, monotonic_ms() + timeout_ms, reply),
-  )
-  case process.receive(reply, timeout_ms + 1000) {
-    Ok(result) -> result.try(result, within(_, max_bytes))
-    Error(Nil) -> Error(TimedOut)
-  }
+  let limit = answered_by(deadline, cancellation)
+  ask(client, id, limit, Subscribe(bytes, id, deadline, _))
+  |> result.try(within(_, max_bytes))
 }
 
 /// The next notification of one listen exchange, or `None` when none
-/// arrived within the wait.
+/// arrived by the deadline. `cancellation` ends the wait and the stream.
 pub fn next_notification(
   client: Client,
   id: String,
-  timeout_ms: Int,
-  max_bytes: Int,
+  until deadline: Int,
+  cancellation cancellation: Option(Token),
+  max_bytes max_bytes: Int,
 ) -> Result(Option(BitArray), Failure) {
-  let Client(subject) = client
-  let reply = process.new_subject()
-  process.send(
-    subject,
-    NextNotification(id, monotonic_ms() + timeout_ms, reply),
-  )
-  case process.receive(reply, timeout_ms + 1000) {
-    Ok(Ok(Some(frame))) -> within(frame, max_bytes) |> result.map(Some)
-    Ok(other) -> other
-    Error(Nil) -> Ok(None)
+  let limit = answered_by(deadline, cancellation)
+  case ask(client, id, limit, NextNotification(id, deadline, _)) {
+    Ok(Some(frame)) -> within(frame, max_bytes) |> result.map(Some)
+    Error(TimedOut) -> Ok(None)
+    other -> other
   }
 }
 
 /// Ends one listen exchange; the child stays running.
 pub fn cancel_subscription(client: Client, id: String) -> Nil {
-  let Client(subject) = client
-  process.send(subject, GiveUp(id))
+  process.send(client.subject, GiveUp(id))
 }
 
 /// Closes the child and stops the client.
 pub fn close(client: Client) -> Nil {
-  let Client(subject) = client
-  case process.subject_owner(subject) {
-    Error(Nil) -> Nil
-    Ok(owner) ->
-      case process.is_alive(owner) {
-        False -> Nil
-        True -> {
-          let reply = process.new_subject()
-          let monitor = process.monitor(owner)
-          process.send(subject, CloseClient(reply))
-          let _ =
-            process.new_selector()
-            |> process.select_map(reply, fn(_) { Nil })
-            |> process.select_specific_monitor(monitor, fn(_) { Nil })
-            |> process.selector_receive(within: 1000)
-          let _ = process.demonitor_process(monitor)
-          Nil
-        }
-      }
-  }
+  let reply = process.new_subject()
+  let _ =
+    wait.for(
+      reply,
+      from: client.owner,
+      limit: answered_by(monotonic_ms(), None),
+      sending: fn() { process.send(client.subject, CloseClient(reply)) },
+    )
+  Nil
 }
 
 // --- actor -------------------------------------------------------------------
