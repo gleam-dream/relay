@@ -110,6 +110,7 @@ import relay/internal/held.{type Held}
 import relay/internal/http_mist
 import relay/internal/jsonrpc
 import relay/internal/origin
+import relay/internal/parameter_header
 import relay/internal/protocol/v2026_07_28 as v2026
 import relay/internal/request_owner
 import relay/reducer
@@ -2236,53 +2237,27 @@ fn valid_parameter_headers(
       {
         Error(Nil) -> True
         Ok(declaration) ->
-          parameter_headers_match(
-            request,
-            declaration.input_schema,
-            Some(arguments),
-          )
+          parameter_header.annotated(declaration.input_schema, Some(arguments))
+          |> list.all(fn(parameter) {
+            parameter_header.is_named(parameter)
+            && parameter_header_matches(request, parameter)
+          })
       }
     _, _, _ -> True
   }
 }
 
-fn parameter_headers_match(
-  request: Request(BitArray),
-  schema: value.Value,
-  argument: Option(value.Value),
-) -> Bool {
-  case member(Some(schema), "properties") {
-    Some(value.Object(properties)) ->
-      list.all(properties, fn(property) {
-        let #(name, schema) = property
-        let argument = member(argument, name)
-        parameter_header_matches(request, schema, argument)
-        && parameter_headers_match(request, schema, argument)
-      })
-    _ -> True
-  }
-}
-
 fn parameter_header_matches(
   request: Request(BitArray),
-  schema: value.Value,
-  argument: Option(value.Value),
+  parameter: parameter_header.Parameter,
 ) -> Bool {
-  case member(Some(schema), "x-mcp-header") {
-    Some(value.String("")) -> False
-    Some(value.String(suffix)) -> {
-      let header =
-        request.get_header(request, "mcp-param-" <> string.lowercase(suffix))
-      case argument, header {
-        None, Error(Nil) | Some(value.Null), Error(Nil) -> True
-        Some(argument), Ok(raw) ->
-          header_value.decode(string.trim(raw))
-          |> result.map(carries(_, argument))
-          |> result.unwrap(False)
-        _, _ -> False
-      }
-    }
-    _ -> True
+  case parameter.argument, request.get_header(request, parameter.header) {
+    None, Error(Nil) | Some(value.Null), Error(Nil) -> True
+    Some(argument), Ok(raw) ->
+      header_value.decode(string.trim(raw))
+      |> result.map(carries(_, argument))
+      |> result.unwrap(False)
+    _, _ -> False
   }
 }
 
@@ -2296,14 +2271,6 @@ fn carries(header: String, argument: value.Value) -> Bool {
     value.Number(expected) ->
       number.parse(header, number.default_limits()) == Ok(expected)
     value.Null | value.Array(_) | value.Object(_) -> False
-  }
-}
-
-fn member(container: Option(value.Value), name: String) -> Option(value.Value) {
-  case container {
-    Some(value.Object(members)) ->
-      list.key_find(members, name) |> option.from_result
-    _ -> None
   }
 }
 
