@@ -452,7 +452,7 @@
     #md-table(3, (
       [*Control / result*], [*Contract*], [*Decision left to caller*],
       [Timeout and deadline], [30 s per request; absolute deadline view shares a total budget and may shorten it], [Multi-page traversal otherwise resets request timeout per page; choose total budget explicitly.],
-      [Cancellation], [HTTP closes that request connection; stdio sends notification; in-process signals handler], [Handler cleanup and external effect reconciliation remain separate.],
+      [Cancellation], [HTTP closes that request connection; stdio sends notification; in-process signals handler; a caller that exits cancels its call], [Handler cleanup and external effect reconciliation remain separate.],
       [Client close], [Owned peer cancels in-flight calls; injected HTTP Gun remains running and calls may finish], [Use per-call cancellation to stop work on the shared HTTP client.],
       [ToolResult], [Succeeded(output,content), ToolFailed(content,structured), InputRequired(requests,state,continuation)], [Continue interaction or choose lossy output projection.],
       [NotSent], [Configuration, pre-send refusal, invalid input, overload; no request sent], [Retry only within caller policy and remaining budget.],

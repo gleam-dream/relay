@@ -75,7 +75,7 @@ import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
-import gleam/erlang/process.{type Subject}
+import gleam/erlang/process.{type Pid, type Subject}
 import gleam/http
 import gleam/http/request
 import gleam/int
@@ -316,7 +316,8 @@ pub fn stdio(executable: String, arguments: List(String)) -> Config {
 ///
 /// At most 100 calls and listen streams may be open at once; one more fails
 /// with `ConnectionClosed(NotSent)`. `with_max_response_bytes` limits the
-/// size of a request here, and nothing limits a response.
+/// size of a request here, and nothing limits a response. A call or a stream
+/// whose caller exits is cancelled.
 pub fn in_process(server: Server(context), context: context) -> Config {
   defaults(
     InProcessTarget(fn(max_frame_bytes) {
@@ -1595,6 +1596,7 @@ type RouterMessage {
   Register(route: Route, reply: Subject(Nil))
   /// The caller is done with an exchange, whether or not it was answered.
   Release(exchange: Int)
+  CallerDown(process.Down)
   RouteOutput(runtime.Output)
   StopRouter
 }
@@ -1603,32 +1605,44 @@ type Route {
   Route(
     exchange: Int,
     outputs: Subject(runtime.Output),
+    caller: Pid,
     /// Ends the exchange in the runtime; harmless once it was answered.
     close: fn() -> Nil,
   )
 }
 
 // Hands each exchange's outputs to its caller, and ends the exchange when
-// the caller releases it.
+// the caller releases it or exits.
 fn route(
-  routes: Dict(Int, Route),
+  routes: Dict(Int, #(Route, process.Monitor)),
   message: RouterMessage,
-) -> actor.Next(Dict(Int, Route), RouterMessage) {
+) -> actor.Next(Dict(Int, #(Route, process.Monitor)), RouterMessage) {
+  let release = fn(exchange) {
+    case dict.get(routes, exchange) {
+      Ok(#(route, monitor)) -> {
+        process.demonitor_process(monitor)
+        route.close()
+      }
+      Error(Nil) -> Nil
+    }
+    dict.delete(routes, exchange)
+  }
   case message {
     Register(route, reply) -> {
       process.send(reply, Nil)
-      actor.continue(dict.insert(routes, route.exchange, route))
+      let monitor = process.monitor(route.caller)
+      actor.continue(dict.insert(routes, route.exchange, #(route, monitor)))
     }
-    Release(exchange) -> {
-      case dict.get(routes, exchange) {
-        Ok(route) -> route.close()
-        Error(Nil) -> Nil
-      }
-      actor.continue(dict.delete(routes, exchange))
-    }
+    Release(exchange) -> actor.continue(release(exchange))
+    CallerDown(down) ->
+      dict.values(routes)
+      |> list.find(fn(entry) { entry.1 == down.monitor })
+      |> result.map(fn(entry) { release({ entry.0 }.exchange) })
+      |> result.unwrap(routes)
+      |> actor.continue
     RouteOutput(output) -> {
       case dict.get(routes, reducer.exchange_id_to_int(output.exchange)) {
-        Ok(route) -> process.send(route.outputs, output)
+        Ok(#(route, _)) -> process.send(route.outputs, output)
         Error(Nil) -> Nil
       }
       actor.continue(routes)
@@ -1643,7 +1657,16 @@ fn in_process_peer(
   max_frame_bytes: Int,
 ) -> Result(Peer, Nil) {
   use started <- result.try(
-    actor.new(dict.new())
+    actor.new_with_initialiser(5000, fn(subject) {
+      actor.initialised(dict.new())
+      |> actor.selecting(
+        process.new_selector()
+        |> process.select(subject)
+        |> process.select_monitors(CallerDown),
+      )
+      |> actor.returning(subject)
+      |> Ok
+    })
     |> actor.on_message(route)
     |> actor.start
     |> result.replace_error(Nil),
@@ -1661,7 +1684,14 @@ fn in_process_peer(
   use rt <- result.try(
     runtime.start(
       srv,
-      runtime.config() |> runtime.with_max_frame_bytes(max_frame_bytes),
+      // The client alone limits a call. It releases the exchange at its
+      // limit and the router does when the caller exits, so the runtime's
+      // own timer must never come first.
+      runtime.config()
+        |> runtime.with_max_frame_bytes(max_frame_bytes)
+        |> runtime.with_invocation_timeout(duration.milliseconds(
+          wait.longest_ms,
+        )),
       fn(output) {
         process.send(router, RouteOutput(output))
         Ok(Nil)
@@ -1674,7 +1704,7 @@ fn in_process_peer(
     let exchange = reducer.exchange_id_to_int(id)
     let outputs = process.new_subject()
     let close = fn() { runtime.exchange_closed(rt, id) }
-    let route = Route(exchange, outputs, close)
+    let route = Route(exchange, outputs, process.self(), close)
     let release = fn() { process.send(router, Release(exchange)) }
     let registered = process.new_subject()
     use Nil <- result.try(
