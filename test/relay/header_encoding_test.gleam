@@ -1,8 +1,10 @@
 //// `Mcp-Name` and `Mcp-Method` travel as plain header values, or as the
 //// `=?base64?...?=` form when a name is not a safe plain header value.
-//// `Mcp-Param-*` headers must match the arguments they mirror.
+//// `Mcp-Param-*` headers must match the arguments they mirror, and the client
+//// sends the ones a tool's schema asks for.
 
 import gleam/bit_array
+import gleam/dict
 import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -12,6 +14,7 @@ import gleam/list
 import gleam/option.{None}
 import gleam/string
 import json/blueprint/codec
+import json/blueprint/number
 import json/blueprint/value
 import mist
 import relay/client
@@ -273,4 +276,251 @@ pub fn absent_nested_parameter_takes_no_header_test() {
   assert admitted(call_annotated([], []))
   assert admitted(call_annotated([#("target", json.null())], []))
   assert mismatched(call_annotated([], [#("mcp-param-tenant", "acme")]))
+}
+
+// --- parameter headers from the client ---------------------------------------
+
+fn mirrored_schema() -> value.Value {
+  object_schema([
+    #("region", annotated("string", "Region")),
+    #(
+      "note",
+      value.Object([
+        #("type", value.Array([value.String("string"), value.String("null")])),
+        #("x-mcp-header", value.String("Note")),
+      ]),
+    ),
+    #("count", annotated("integer", "Count")),
+    #("dry", annotated("boolean", "Dry-Run")),
+    #("target", object_schema([#("tenant", annotated("string", "Tenant"))])),
+    #("plain", value.Object([#("type", value.String("string"))])),
+  ])
+}
+
+// An object codec that keeps the arguments exactly as they are.
+fn raw_object() -> codec.Codec(value.Value) {
+  codec.custom(
+    encode: Ok,
+    decode: Ok,
+    schema: option.from_result(codec.schema(codec.success(Nil))),
+    placeholder: value.Object([]),
+  )
+}
+
+fn mirrored_definition(
+  schema: value.Value,
+) -> tool.Definition(value.Value, String) {
+  tool.define("mirrored", raw_object(), codec.string())
+  |> tool.with_input_schema(schema)
+}
+
+/// Runs `use_peer` with a client of a Relay endpoint that serves one tool with
+/// this schema. Each `tools/call` reports its `Mcp-Param-*` headers to `seen`.
+fn with_mirroring_peer(
+  schema: value.Value,
+  configure: fn(client.Config) -> client.Config,
+  use_peer: fn(client.Client, Subject(List(#(String, String)))) -> Nil,
+) -> Nil {
+  let definition = mirrored_definition(schema)
+  let paused =
+    tool.define("paused", raw_object(), codec.string())
+    |> tool.with_input_schema(schema)
+    |> tool.handle_call(fn(call, _) {
+      case dict.is_empty(tool.input_responses(call)) {
+        True ->
+          Ok(
+            tool.request_input(
+              dict.from_list([
+                #(
+                  "confirm",
+                  tool.InputRequest(tool.Elicitation, value.Object([])),
+                ),
+              ]),
+            ),
+          )
+        False -> Ok(tool.complete("resumed"))
+      }
+    })
+  let assert Ok(relay) =
+    http.handler(
+      http.new(
+        server.new([definition |> tool.handle(fn(_) { Ok("ran") }), paused]),
+      ),
+    )
+  let seen = process.new_subject()
+  let ports = process.new_subject()
+  let assert Ok(_) =
+    mist.new(fn(incoming: Request(mist.Connection)) {
+      let assert Ok(buffered) = mist.read_body(incoming, 1_000_000)
+      case request.get_header(buffered, "mcp-method") {
+        Ok("tools/call") ->
+          process.send(
+            seen,
+            list.filter(buffered.headers, fn(header) {
+              string.starts_with(header.0, "mcp-param-")
+            })
+              |> list.sort(fn(a, b) { string.compare(a.0, b.0) }),
+          )
+        _ -> Nil
+      }
+      http.handle(relay, buffered) |> response.map(mist.Bytes)
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.after_start(fn(port, _scheme, _interface) {
+      process.send(ports, port)
+    })
+    |> mist.start
+  let assert Ok(port) = process.receive(ports, 2000)
+  let assert Ok(config) =
+    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(peer) = client.connect(configure(config))
+  use_peer(peer, seen)
+  client.close(peer)
+  http.stop(relay)
+}
+
+fn unchanged(config: client.Config) -> client.Config {
+  config
+}
+
+fn integer(value: Int) -> value.Value {
+  let assert Ok(number) = number.from_int(value)
+  value.Number(number)
+}
+
+fn ran(outcome: Result(client.ToolResult(output), client.Error)) -> Bool {
+  case outcome {
+    Ok(client.Succeeded(..)) -> True
+    _ -> False
+  }
+}
+
+pub fn client_headers_are_admitted_by_the_endpoint_test() {
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  let call = fn(arguments) {
+    let outcome =
+      client.call(
+        peer,
+        mirrored_definition(mirrored_schema()),
+        value.Object(arguments),
+      )
+    assert ran(outcome)
+    let assert Ok(headers) = process.receive(seen, 1000)
+    headers
+  }
+
+  assert call([#("region", value.String("us west 1"))])
+    == [#("mcp-param-region", "us west 1")]
+  assert call([#("region", value.String(""))]) == [#("mcp-param-region", "")]
+  list.each(
+    ["日本語", " padded ", "a\r\nb: c", "\tindented", "=?base64?x?=", "del\u{7f}"],
+    fn(text) {
+      assert call([#("region", value.String(text))])
+        == [#("mcp-param-region", sentinel(text))]
+    },
+  )
+
+  assert call([#("count", integer(42))]) == [#("mcp-param-count", "42")]
+  assert call([#("count", integer(-1000))]) == [#("mcp-param-count", "-1000")]
+  assert call([#("count", integer(9_007_199_254_740_991))])
+    == [#("mcp-param-count", "9007199254740991")]
+  assert call([#("dry", value.Bool(True))]) == [#("mcp-param-dry-run", "true")]
+  assert call([#("dry", value.Bool(False))])
+    == [#("mcp-param-dry-run", "false")]
+
+  // A nullable string is mirrored when it has a value, and only then.
+  assert call([#("note", value.String("hi"))]) == [#("mcp-param-note", "hi")]
+  assert call([#("note", value.Null)]) == []
+
+  assert call([
+      #("plain", value.String("not mirrored")),
+      #("target", value.Object([#("tenant", value.String("acme"))])),
+    ])
+    == [#("mcp-param-tenant", "acme")]
+  assert call([]) == []
+}
+
+pub fn client_mirrors_the_arguments_of_a_discovered_tool_test() {
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  let assert Ok(tools) = client.list_tools(peer)
+  let assert Ok(declaration) =
+    list.find(tools, fn(found) { found.name == "mirrored" })
+  assert ran(client.call_discovered(
+    peer,
+    declaration,
+    value.Object([#("region", value.String("eu"))]),
+  ))
+  assert process.receive(seen, 1000) == Ok([#("mcp-param-region", "eu")])
+}
+
+pub fn client_repeats_parameter_headers_when_it_resumes_test() {
+  use peer, seen <- with_mirroring_peer(
+    mirrored_schema(),
+    client.with_input_methods(_, [tool.Elicitation]),
+  )
+  let paused =
+    tool.define("paused", raw_object(), codec.string())
+    |> tool.with_input_schema(mirrored_schema())
+  let assert Ok(client.InputRequired(continuation, _)) =
+    client.call(peer, paused, value.Object([#("region", value.String("eu"))]))
+  assert process.receive(seen, 1000) == Ok([#("mcp-param-region", "eu")])
+  assert ran(client.resume(
+    continuation,
+    dict.from_list([#("confirm", json.object([]))]),
+  ))
+  assert process.receive(seen, 1000) == Ok([#("mcp-param-region", "eu")])
+}
+
+pub fn client_refuses_an_integer_no_header_may_carry_test() {
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  let assert Error(error) =
+    client.call(
+      peer,
+      mirrored_definition(mirrored_schema()),
+      value.Object([#("count", integer(9_007_199_254_740_992))]),
+    )
+  let assert client.InvalidArguments(_) = client.reason(error)
+  assert process.receive(seen, 100) == Error(Nil)
+}
+
+pub fn caller_headers_replace_parameter_headers_test() {
+  use peer, seen <- with_mirroring_peer(
+    mirrored_schema(),
+    client.with_headers(_, fn() { [#("mcp-param-region", "us")] }),
+  )
+  let _ =
+    client.call(
+      peer,
+      mirrored_definition(mirrored_schema()),
+      value.Object([#("region", value.String("eu"))]),
+    )
+  assert process.receive(seen, 1000) == Ok([#("mcp-param-region", "us")])
+}
+
+// MCP does not allow these annotations. The client neither sends a header for
+// them nor refuses the call; the endpoint decides.
+pub fn client_sends_no_header_for_an_invalid_annotation_test() {
+  let schema =
+    object_schema([
+      #("ratio", annotated("number", "Ratio")),
+      #("spaced", annotated("string", "My Region")),
+      #("empty", annotated("string", "")),
+      #("one", annotated("string", "Same")),
+      #("two", annotated("string", "SAME")),
+    ])
+  use peer, seen <- with_mirroring_peer(schema, unchanged)
+  let _ =
+    client.call(
+      peer,
+      mirrored_definition(schema),
+      value.Object([
+        #("ratio", integer(2)),
+        #("spaced", value.String("a")),
+        #("empty", value.String("b")),
+        #("one", value.String("c")),
+        #("two", value.String("d")),
+      ]),
+    )
+  assert process.receive(seen, 1000) == Ok([])
 }
