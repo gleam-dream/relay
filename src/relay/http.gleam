@@ -2177,9 +2177,15 @@ fn host_allowed(authority: String, allowed: List(String)) -> Bool {
 
 fn authority_host(authority: String) -> String {
   case string.starts_with(authority, "[") {
+    // Only a port may follow the bracket; anything else is another name.
     True ->
-      case string.split(authority, on: "]") {
-        [host, ..] -> string.drop_start(host, 1)
+      case string.split_once(string.drop_start(authority, 1), on: "]") {
+        Ok(#(host, "")) -> host
+        Ok(#(host, ":" <> port)) ->
+          case int.parse(port) {
+            Ok(_) -> host
+            Error(Nil) -> authority
+          }
         _ -> authority
       }
     False ->
