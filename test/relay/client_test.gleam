@@ -5,6 +5,7 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/result
 import gleam/string
 import gleam/time/duration
 import http_gun/cancellation
@@ -555,6 +556,39 @@ pub fn in_process_close_cancels_in_flight_calls_at_once_test() {
   let assert Ok("cancelled") = process.receive(observed, 2000)
 }
 
+pub fn in_process_call_after_close_is_a_closed_connection_test() {
+  let peer = testing.connect(local_server(process.new_subject()), Nil)
+  client.close(peer)
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.call(peer, echo_definition(), "Ada") |> reason_support.of
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
+}
+
+// The runtime's own limit is 30 s; a longer client timeout must win. gleeunit
+// stops a plain test after 5 s; this generator form allows 60 s.
+pub fn in_process_call_may_outlast_the_default_runtime_limit_test_() {
+  #(atom.create("timeout"), 60, fn() {
+    let long =
+      tool.define("long", named_input(), codec.string())
+      |> tool.handle(fn(name) {
+        process.sleep(31_000)
+        Ok("done " <> name)
+      })
+    let assert Ok(peer) =
+      client.in_process(server.new([long]), Nil)
+      |> client.with_timeout(duration.seconds(45))
+      |> client.connect
+    let assert Ok(client.Succeeded("done Ada", _)) =
+      client.call(
+        peer,
+        tool.define("long", named_input(), codec.string()),
+        "Ada",
+      )
+    client.close(peer)
+  })
+}
+
 pub fn in_process_deadline_and_cancellation_cancel_the_handler_test() {
   let observed = process.new_subject()
   let peer = testing.connect(local_server(observed), Nil)
@@ -577,6 +611,90 @@ pub fn in_process_deadline_and_cancellation_cancel_the_handler_test() {
   }
   let assert Error(client.Cancelled(_)) = outcome |> reason_support.of
   let assert Ok("cancelled") = process.receive(observed, 2000)
+  client.close(peer)
+}
+
+// A view may allow more time than the client's timeout; the shorter one wins
+// and the handler is told.
+pub fn in_process_timeout_ends_a_call_whose_view_allows_more_test() {
+  let observed = process.new_subject()
+  let assert Ok(peer) =
+    client.in_process(local_server(observed), Nil)
+    |> client.with_timeout(duration.milliseconds(300))
+    |> client.connect
+  let started = monotonic_ms()
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    peer
+    |> client.with_deadline(deadline.after(duration.seconds(10)))
+    |> client.call(slow_definition(), "late")
+    |> reason_support.of
+  let assert True = monotonic_ms() - started < 1500
+  let assert Ok("cancelled") = process.receive(observed, 1000)
+  client.close(peer)
+}
+
+pub fn in_process_call_is_cancelled_when_its_caller_exits_test() {
+  let observed = process.new_subject()
+  let peer = testing.connect(local_server(observed), Nil)
+  let caller =
+    process.spawn_unlinked(fn() {
+      client.call(peer, slow_definition(), "abandoned")
+    })
+  process.sleep(200)
+  process.kill(caller)
+  let assert Ok("cancelled") = process.receive(observed, 1500)
+  client.close(peer)
+}
+
+// 100 streams may be open at once; a listener that exits frees its place.
+pub fn in_process_listeners_that_exit_free_their_places_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  let opened = process.new_subject()
+  list.repeat(Nil, 100)
+  |> list.each(fn(_) {
+    process.spawn_unlinked(fn() {
+      let outcome = client.listen(peer, [subscriptions.ToolsListChanged])
+      process.send(opened, result.is_ok(outcome))
+    })
+  })
+  list.repeat(Nil, 100)
+  |> list.each(fn(_) {
+    let assert Ok(True) = process.receive(opened, 2000)
+  })
+  process.sleep(200)
+  let assert Ok(_) = client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close(peer)
+}
+
+pub fn in_process_listen_ends_when_its_view_is_cancelled_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  use token <- cancellation.with_token
+  let assert Ok(subscription) =
+    client.with_cancellation(peer, token)
+    |> client.listen([subscriptions.ToolsListChanged])
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      cancellation.cancel(token)
+    })
+  let started = monotonic_ms()
+  let assert Error(client.Cancelled(client.MaybeSent)) =
+    client.next_notification(subscription, duration.seconds(3))
+    |> reason_support.of
+  let assert True = monotonic_ms() - started < 1500
+  client.close(peer)
+}
+
+pub fn in_process_listen_ends_at_its_view_deadline_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  let assert Ok(subscription) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+  let started = monotonic_ms()
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.next_notification(subscription, duration.seconds(3))
+    |> reason_support.of
+  let assert True = monotonic_ms() - started < 1500
   client.close(peer)
 }
 

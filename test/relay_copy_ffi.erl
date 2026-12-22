@@ -2,7 +2,8 @@
 %% process, and every term that crosses a process boundary while a function
 %% runs (messages sent and closures handed to new processes).
 -module(relay_copy_ffi).
--export([flat_bytes/1, crossings/1, heap_bytes/0, shared_bytes/0]).
+-export([flat_bytes/1, crossings/1, heap_bytes/0, linked_heap_bytes/0,
+         shared_bytes/0]).
 
 flat_bytes(Term) ->
     erts_debug:flat_size(Term) * erlang:system_info(wordsize).
@@ -13,6 +14,16 @@ heap_bytes() ->
     erlang:garbage_collect(),
     {total_heap_size, Words} = process_info(self(), total_heap_size),
     Words * erlang:system_info(wordsize).
+
+%% The same for the processes linked to the calling one.
+linked_heap_bytes() ->
+    {links, Links} = process_info(self(), links),
+    Heap = fun(Pid) ->
+        erlang:garbage_collect(Pid),
+        {total_heap_size, Words} = process_info(Pid, total_heap_size),
+        Words * erlang:system_info(wordsize)
+    end,
+    lists:sum([Heap(Pid) || Pid <- Links, is_pid(Pid)]).
 
 %% Bytes the node keeps in persistent_term, Relay's shared storage.
 shared_bytes() ->

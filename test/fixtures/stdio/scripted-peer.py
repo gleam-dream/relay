@@ -6,6 +6,7 @@ Tools, all returning one text block:
 - mutate: counts the call and answers.
 - count: the number of mutate calls received.
 - cancels: the number of notifications/cancelled received.
+- exit: exits without answering.
 subscriptions/listen is acknowledged and never notified.
 """
 
@@ -64,3 +65,5 @@ for line in sys.stdin:
             text(request["id"], mutations)
         elif name == "cancels":
             text(request["id"], cancels)
+        elif name == "exit":
+            sys.exit(0)
