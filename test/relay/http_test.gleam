@@ -848,6 +848,19 @@ pub fn mounted_handler_refuses_bad_requests_test() {
   listen.status |> should.equal(406)
 }
 
+pub fn bracketed_host_must_end_at_the_bracket_or_a_port_test() {
+  let handler = mounted(http.new(echo_server()))
+  let status = fn(host) {
+    http.handle(handler, echo_call("x") |> request.set_host(host)).status
+  }
+  status("[::1]") |> should.equal(200)
+  status("[::1]:8080") |> should.equal(200)
+  status("[::1].evil.example") |> should.equal(403)
+  status("[::1]junk") |> should.equal(403)
+  status("[::1]:80.evil.example") |> should.equal(403)
+  status("[::1") |> should.equal(403)
+}
+
 fn origin_status(handler: http.Handler(Nil), origin: String) -> Int {
   http.handle(handler, echo_call("x") |> request.set_header("origin", origin)).status
 }
