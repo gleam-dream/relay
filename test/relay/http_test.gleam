@@ -493,6 +493,32 @@ pub fn response_over_the_limit_is_not_sent_test() {
   http.stop(listener)
 }
 
+/// A progress notification is not a response: a buffered call whose result
+/// exceeds the limit answers 504, whether or not it reported progress first.
+pub fn buffered_overflow_after_progress_is_not_a_success_test() {
+  let oversized =
+    tool.define("oversized", no_input(), codec.string())
+    |> tool.handle_call(fn(call, _input) {
+      tool.report_progress(call, 1.0, None, None)
+      // The endpoint reads the progress before the result is refused.
+      process.sleep(50)
+      Ok(tool.complete(string.repeat("x", 5000)))
+    })
+  let handler =
+    mounted(
+      http.new(server.new([oversized])) |> http.with_max_response_bytes(1000),
+    )
+  let request =
+    testing.request("tools/call", [#("name", json.string("oversized"))])
+    |> request.set_body(progress_call_envelope("oversized"))
+
+  let response = http.handle(handler, request)
+
+  testing.body_text(response)
+  |> should.equal("Relay response timed out or exceeded its limit")
+  response.status |> should.equal(504)
+}
+
 pub fn live_sse_progress_burst_disconnect_cancels_worker_test() {
   let notices = process.new_subject()
   let listener =
