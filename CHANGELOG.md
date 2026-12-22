@@ -5,6 +5,28 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ## Unreleased
 
+### Changed
+
+- **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
+  annotations, so a tool may disappear after you upgrade.** Nothing reports
+  a hidden tool. `call` and `call_discovered` refuse it with
+  `InvalidArguments` before sending anything. MCP 2026-07-28 requires a client
+  to leave these tools out. To find one, compare `list_tools` with
+  `list_raw(client, "tools/list", "tools")`, then correct the annotation on
+  the server. An annotation is invalid when:
+  - its value is not a string, is empty, or is not an HTTP header name;
+  - two properties use the same name, ignoring case;
+  - its property states a type other than string, integer or boolean. A
+    `number` is invalid. `null` is allowed beside a valid type, as in
+    `["string", "null"]`, but not alone;
+  - it is not on a property reached from the root through `properties` alone,
+    for example inside `items`, `anyOf` or `$defs`.
+
+  Stdio and in-process clients ignore these annotations, as before.
+
+- Over HTTP, an annotated argument that is not a string, boolean, integer or
+  null is refused with `InvalidArguments` before sending.
+
 ### Fixed
 
 - The HTTP server no longer answers a call with a progress notification and

@@ -2105,7 +2105,8 @@ pub opaque type Continuation(output) {
 /// Over HTTP, an argument whose property in the definition's input schema
 /// declares `x-mcp-header` also travels in its `Mcp-Param-*` header, as the
 /// server requires. An annotated integer outside -(2^53 - 1) to 2^53 - 1 is
-/// refused with `InvalidArguments`, because MCP allows no header for it. When
+/// refused with `InvalidArguments`, because MCP allows no header for it, and
+/// so is a tool whose annotations are invalid (see `list_tools`). When
 /// the definition's schema lacks annotations the server declares, the server
 /// refuses the call: take the schema from `list_tools` and use
 /// `call_discovered`, or set it with `tool.with_input_schema`. The client
@@ -2494,8 +2495,35 @@ fn tool_declaration_decoder() -> Decoder(tool.Declaration) {
 }
 
 /// Every tool the server lists, across all pages.
+///
+/// Over HTTP, a tool with an invalid `x-mcp-header` annotation in its input
+/// schema is left out without a warning, as MCP requires, and `call` and
+/// `call_discovered` refuse it with `InvalidArguments`. `list_raw` still
+/// shows it. An annotation is invalid when:
+///
+/// - its value is not a string, is empty, or is not an HTTP header name;
+/// - two properties use the same name, ignoring case;
+/// - its property states a type other than string, integer or boolean. A
+///   `number` is invalid. `null` is allowed beside a valid type, as in
+///   `["string", "null"]`, but not alone;
+/// - it is not on a property reached from the root through `properties`
+///   alone, for example inside `items`, `anyOf` or `$defs`.
+///
+/// Stdio and in-process clients ignore these annotations.
 pub fn list_tools(client: Client) -> Result(List(tool.Declaration), Error) {
-  pages(client, "tools/list", "tools", tool_declaration_decoder())
+  use tools <- result.map(pages(
+    client,
+    "tools/list",
+    "tools",
+    tool_declaration_decoder(),
+  ))
+  case client.config.target {
+    HttpTarget(..) ->
+      list.filter(tools, fn(found) {
+        result.is_ok(parameter_header.check(found.input_schema))
+      })
+    StdioTarget(_) | InProcessTarget(_) -> tools
+  }
 }
 
 /// Every static resource the server lists.
@@ -2595,7 +2623,8 @@ pub fn list_prompts(
 }
 
 /// Every item of a paginated listing method, such as `"tools/list"` with
-/// collection `"tools"`, as exact JSON values.
+/// collection `"tools"`, as exact JSON values. Nothing is left out: unlike
+/// `list_tools`, it shows tools with invalid `x-mcp-header` annotations.
 pub fn list_raw(
   client: Client,
   method: String,
