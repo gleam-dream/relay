@@ -426,14 +426,6 @@ pub fn is_response_frame(bytes: BitArray) -> Bool {
   result.is_ok(response_status(bytes))
 }
 
-/// Returns the Streamable HTTP status required for protocol-level errors.
-pub fn http_response_status(bytes: BitArray) -> Option(Int) {
-  case parse_envelope(bytes) {
-    Ok(dynamic) -> error_status(dynamic)
-    Error(Nil) -> None
-  }
-}
-
 /// Classifies an outgoing frame from one parse: `Error` for a notification
 /// or an unreadable frame, `Ok` for a response or error object, with the
 /// Streamable HTTP status its error code requires, if any.

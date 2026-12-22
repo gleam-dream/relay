@@ -1804,17 +1804,14 @@ fn buffered(
     }
     TooLate -> {
       finish(broker, rt)
-      http_mist.Buffered(plain(
-        504,
-        "Relay response timed out or exceeded its limit",
-      ))
+      http_mist.Buffered(no_response())
     }
   }
 }
 
 type Collection {
-  /// The frames, and the HTTP status of the last one when it was already
-  /// classified as the response.
+  /// The frames, the last of which is the response, and the HTTP status
+  /// its error code requires, if any.
   Collected(frames: List(BitArray), status: Option(Int))
   TooLate
 }
@@ -1834,11 +1831,9 @@ fn collect(
         http_mist.Idle -> collect(broker, deadline, frames)
         // Nothing selects a closure here: the request owner watches it.
         http_mist.Gone -> TooLate
-        http_mist.Ended ->
-          case frames {
-            [] -> TooLate
-            _ -> Collected(list.reverse(frames), final_status(frames))
-          }
+        // A response returns below as soon as it arrives, so output that
+        // ends here carried notifications at most.
+        http_mist.Ended -> TooLate
         http_mist.Data(bytes) -> {
           let frames = [bytes, ..frames]
           case v2026.response_status(bytes) {
@@ -2292,15 +2287,20 @@ fn parameter_header_matches(
 // --- responses ---------------------------------------------------------------
 
 fn respond_with_frames(frames: List(BitArray)) -> Response(BytesTree) {
-  respond(frames, final_status(list.reverse(frames)))
+  case list.last(frames) {
+    Error(Nil) -> respond(frames, None)
+    Ok(last) ->
+      case v2026.response_status(last) {
+        Ok(status) -> respond(frames, status)
+        // Notifications alone are not a response.
+        Error(Nil) -> no_response()
+      }
+  }
 }
 
-// The HTTP status of the newest frame, given newest first.
-fn final_status(newest_first: List(BitArray)) -> Option(Int) {
-  case newest_first {
-    [bytes, ..] -> v2026.http_response_status(bytes)
-    [] -> None
-  }
+// The output ended or ran out of time before a response arrived.
+fn no_response() -> Response(BytesTree) {
+  plain(504, "Relay response timed out or exceeded its limit")
 }
 
 // Answers with the last frame under an HTTP status worked out earlier.
