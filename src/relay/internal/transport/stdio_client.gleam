@@ -5,11 +5,12 @@
 //// caller still waits: a request whose deadline passed, whose caller
 //// cancelled or whose caller exited before its turn is answered without
 //// being written. While a request is in flight the actor monitors its
-//// caller and cancels the request when the caller exits. The ids of
-//// requests given up in flight are remembered, so a response that crosses
-//// the cancellation on the pipe is dropped instead of being taken for the
-//// next request's answer. A wait for a notification serves requests that
-//// arrive meanwhile.
+//// caller and cancels the request when the caller exits. A wait for a
+//// notification serves requests that arrive meanwhile.
+////
+//// The child may answer or notify an exchange before it reads that it ended.
+//// Such a frame is dropped as it arrives: a notification unless its stream is
+//// open, a response when its id was given up.
 ////
 //// The command is held in a closure, so `string.inspect` and crash reports
 //// print a function reference instead of the executable and its arguments.
@@ -23,6 +24,7 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
+import gleam/set.{type Set}
 import relay/internal/stdio_frames.{
   type Framer, Frame, FrameOversized, InvalidTrailingBytes, feed_framer,
   new_framer,
@@ -30,9 +32,9 @@ import relay/internal/stdio_frames.{
 
 const max_buffered_frames = 256
 
-// How many given-up request ids are remembered. Ids are unique per request,
-// so forgetting the oldest only matters for a response more than this many
-// cancellations late.
+// How many given-up ids are remembered, of calls and of closed streams. Ids
+// are unique, so forgetting the oldest only matters for a response more than
+// this many cancellations late.
 const max_abandoned = 256
 
 /// Why a request failed.
@@ -72,23 +74,22 @@ type Message {
     max_pending: Int,
     reply: Subject(Result(BitArray, Failure)),
   )
-  /// The caller of `id` gave up, whether the request is in flight, still
-  /// waiting or already answered.
-  CancelInFlight(id: String)
+  /// The caller of `id`, a call or a listen stream, gave up, whether the
+  /// exchange is in progress, still waiting or already answered.
+  GiveUp(id: String)
   /// The caller of the exchange in progress exited.
   CallerDown
   Subscribe(
     bytes: BitArray,
     id: String,
-    timeout_ms: Int,
+    deadline: Int,
     reply: Subject(Result(BitArray, Failure)),
   )
   NextNotification(
     id: String,
-    timeout_ms: Int,
+    deadline: Int,
     reply: Subject(Result(Option(BitArray), Failure)),
   )
-  CancelSubscription(id: String, reply: Subject(Nil))
   ClientPortMessage(PortMessage)
   CloseClient(reply: Subject(Nil))
 }
@@ -104,9 +105,9 @@ type State {
     framer: Framer,
     frames: List(BitArray),
     notifications: List(BitArray),
-    closed_subscriptions: List(String),
-    /// Ids of requests whose caller gave up, newest first, at most
-    /// `max_abandoned`.
+    /// Ids of the listen streams that were written and not closed.
+    open: Set(String),
+    /// Ids whose caller gave up, newest first, at most `max_abandoned`.
     abandoned: List(String),
     subject: Subject(Message),
     max_frame_bytes: Int,
@@ -158,7 +159,7 @@ pub fn connect(
         framer: new_framer(max_frame_bytes),
         frames: [],
         notifications: [],
-        closed_subscriptions: [],
+        open: set.new(),
         abandoned: [],
         subject: subject,
         max_frame_bytes: max_frame_bytes,
@@ -229,7 +230,7 @@ fn await_reply(
     Error(Nil) ->
       case cancelled(), monotonic_ms() > deadline {
         True, _ -> {
-          process.send(subject, CancelInFlight(id))
+          process.send(subject, GiveUp(id))
           case process.receive(reply, 1000) {
             Ok(Ok(frame)) -> Ok(frame)
             Ok(Error(CancelledUnsent)) -> Error(CancelledUnsent)
@@ -259,7 +260,10 @@ pub fn subscribe(
 ) -> Result(BitArray, Failure) {
   let Client(subject) = client
   let reply = process.new_subject()
-  process.send(subject, Subscribe(bytes, id, timeout_ms, reply))
+  process.send(
+    subject,
+    Subscribe(bytes, id, monotonic_ms() + timeout_ms, reply),
+  )
   case process.receive(reply, timeout_ms + 1000) {
     Ok(result) -> result.try(result, within(_, max_bytes))
     Error(Nil) -> Error(TimedOut)
@@ -276,7 +280,10 @@ pub fn next_notification(
 ) -> Result(Option(BitArray), Failure) {
   let Client(subject) = client
   let reply = process.new_subject()
-  process.send(subject, NextNotification(id, timeout_ms, reply))
+  process.send(
+    subject,
+    NextNotification(id, monotonic_ms() + timeout_ms, reply),
+  )
   case process.receive(reply, timeout_ms + 1000) {
     Ok(Ok(Some(frame))) -> within(frame, max_bytes) |> result.map(Some)
     Ok(other) -> other
@@ -287,10 +294,7 @@ pub fn next_notification(
 /// Ends one listen exchange; the child stays running.
 pub fn cancel_subscription(client: Client, id: String) -> Nil {
   let Client(subject) = client
-  let reply = process.new_subject()
-  process.send(subject, CancelSubscription(id, reply))
-  let _ = process.receive(reply, 1000)
-  Nil
+  process.send(subject, GiveUp(id))
 }
 
 /// Closes the child and stops the client.
@@ -345,7 +349,7 @@ fn handle_message(
     }
     Request(bytes, id, deadline, _, reply) ->
       case admit(state, id, deadline, reply) {
-        Error(#(failure, state)) -> {
+        Error(failure) -> {
           process.send(reply, Error(failure))
           actor.continue(state)
         }
@@ -356,15 +360,16 @@ fn handle_message(
             reply_to(reply),
           )
       }
-    Subscribe(bytes, id, timeout_ms, reply) ->
-      case state.port {
-        None -> {
-          process.send(reply, Error(NotRunning))
+    Subscribe(bytes, id, deadline, reply) ->
+      case admit(state, id, deadline, reply) {
+        Error(failure) -> {
+          process.send(reply, Error(failure))
           actor.continue(state)
         }
-        Some(port) -> {
+        Ok(#(port, _)) -> {
+          // Recorded before the child can notify it.
+          let state = State(..state, open: set.insert(state.open, id))
           send_command(port, bit_array.append(bytes, <<"\n">>))
-          let deadline = monotonic_ms() + timeout_ms
           settle(
             state,
             await_notification(state, deadline, id, [], mailbox(state)),
@@ -372,14 +377,13 @@ fn handle_message(
           )
         }
       }
-    NextNotification(id, timeout_ms, reply) ->
-      case list.contains(state.closed_subscriptions, id) {
-        True -> {
+    NextNotification(id, deadline, reply) ->
+      case set.contains(state.open, id) {
+        False -> {
           process.send(reply, Error(NotRunning))
           actor.continue(state)
         }
-        False -> {
-          let deadline = monotonic_ms() + timeout_ms
+        True -> {
           // A listener that exits stops its wait, like a wait that ran out.
           let #(selector, monitor) = case process.subject_owner(reply) {
             Ok(listener) -> {
@@ -411,31 +415,14 @@ fn handle_message(
           }
         }
       }
-    CancelSubscription(id, reply) -> {
-      case state.port, list.contains(state.closed_subscriptions, id) {
-        Some(port), False -> send_command(port, cancellation_frame(id))
-        _, _ -> Nil
-      }
-      process.send(reply, Nil)
-      actor.continue(
-        State(
-          ..state,
-          frames: list.filter(state.frames, fn(frame) { !belongs_to(frame, id) }),
-          notifications: list.filter(state.notifications, fn(frame) {
-            !belongs_to(frame, id)
-          }),
-          closed_subscriptions: [id, ..state.closed_subscriptions],
-        ),
-      )
-    }
-    // The request is still waiting in the mailbox, or was already answered.
-    CancelInFlight(id) -> actor.continue(abandon(state, id))
+    GiveUp(id) -> actor.continue(give_up(state, id))
     // The monitor of a finished exchange; nothing is in progress.
     CallerDown -> actor.continue(state)
     ClientPortMessage(PortData(chunk)) ->
       case collect(state, chunk) {
         Ok(state) -> actor.continue(state)
-        Error(_) -> actor.continue(reset(state))
+        // The child still runs and so do its streams.
+        Error(_) -> actor.continue(State(..reset(state), open: state.open))
       }
     ClientPortMessage(PortExit(_)) ->
       actor.continue(reset(State(..state, port: None)))
@@ -499,21 +486,20 @@ fn reject_queued(queued: List(Message)) -> Nil {
       Subscribe(reply: reply, ..) -> process.send(reply, Error(ClientClosed))
       NextNotification(reply: reply, ..) ->
         process.send(reply, Error(ClientClosed))
-      CancelSubscription(_, reply) -> process.send(reply, Nil)
       CloseClient(reply) -> process.send(reply, Nil)
-      CancelInFlight(_) | CallerDown | ClientPortMessage(_) -> Nil
+      GiveUp(_) | CallerDown | ClientPortMessage(_) -> Nil
     }
   })
 }
 
-// Decides whether a request is still worth writing when its turn comes.
-// `Ok` carries the child and the caller to monitor.
+// Decides whether a call or listen is still worth writing when its turn
+// comes. `Ok` carries the child and the caller to monitor.
 fn admit(
   state: State,
   id: String,
   deadline: Int,
   reply: Subject(Result(BitArray, Failure)),
-) -> Result(#(Pid, Pid), #(Failure, State)) {
+) -> Result(#(Pid, Pid), Failure) {
   let caller = case process.subject_owner(reply) {
     Ok(caller) ->
       case process.is_alive(caller) {
@@ -523,18 +509,11 @@ fn admit(
     Error(Nil) -> Error(Nil)
   }
   case state.port, list.contains(state.abandoned, id), caller {
-    None, _, _ -> Error(#(NotRunning, state))
-    _, True, _ | _, _, Error(Nil) ->
-      Error(#(
-        CancelledUnsent,
-        State(
-          ..state,
-          abandoned: list.filter(state.abandoned, fn(found) { found != id }),
-        ),
-      ))
+    None, _, _ -> Error(NotRunning)
+    _, True, _ | _, _, Error(Nil) -> Error(CancelledUnsent)
     Some(port), False, Ok(caller) ->
       case monotonic_ms() >= deadline {
-        True -> Error(#(TimedOutUnsent, state))
+        True -> Error(TimedOutUnsent)
         False -> Ok(#(port, caller))
       }
   }
@@ -571,7 +550,8 @@ fn watching(
   |> process.select_specific_monitor(monitor, fn(_) { CallerDown })
 }
 
-// Removes the queued request with this id, returning its reply subject.
+// Removes the queued call or listen with this id, returning its reply
+// subject.
 fn take_request(
   queued: List(Message),
   id: String,
@@ -579,25 +559,57 @@ fn take_request(
   case
     list.split_while(queued, fn(message) {
       case message {
-        Request(id: found, ..) -> found != id
+        Request(id: found, ..) | Subscribe(id: found, ..) -> found != id
         _ -> True
       }
     })
   {
-    #(before, [Request(reply: reply, ..), ..after]) ->
+    #(before, [Request(reply: reply, ..), ..after])
+    | #(before, [Subscribe(reply: reply, ..), ..after]) ->
       Ok(#(reply, list.append(before, after)))
     _ -> Error(Nil)
   }
 }
 
+// Ends an exchange that is not in progress. An open stream is known to the
+// child; anything else is still waiting in the mailbox or was answered.
+fn give_up(state: State, id: String) -> State {
+  case set.contains(state.open, id) {
+    True -> withdraw(state, id)
+    False -> abandon(state, id)
+  }
+}
+
+// Tells the child that a written exchange ended.
+fn withdraw(state: State, id: String) -> State {
+  case state.port {
+    Some(port) -> send_command(port, cancellation_frame(id))
+    None -> Nil
+  }
+  abandon(state, id)
+}
+
 fn abandon(state: State, id: String) -> State {
-  case list.contains(state.abandoned, id) {
-    True -> state
-    False ->
-      State(
-        ..state,
-        abandoned: list.take([id, ..state.abandoned], max_abandoned),
-      )
+  let others = list.filter(state.abandoned, fn(found) { found != id })
+  let state =
+    State(
+      ..state,
+      open: set.delete(state.open, id),
+      abandoned: list.take([id, ..others], max_abandoned),
+    )
+  State(
+    ..state,
+    frames: list.filter(state.frames, expected(state, _)),
+    notifications: list.filter(state.notifications, expected(state, _)),
+  )
+}
+
+// Whether somebody may still read this frame.
+fn expected(state: State, frame: BitArray) -> Bool {
+  case subscription_id(frame), response_id(frame) {
+    Ok(id), _ -> set.contains(state.open, id)
+    _, Ok(Some(id)) -> !list.contains(state.abandoned, id)
+    _, _ -> True
   }
 }
 
@@ -644,7 +656,7 @@ fn serve(
   resume: fn(State, List(Message)) -> Await,
 ) -> Await {
   case admit(state, id, deadline, reply) {
-    Error(#(failure, state)) -> {
+    Error(failure) -> {
       process.send(reply, Error(failure))
       serve_queued(state, queued, resume)
     }
@@ -661,12 +673,8 @@ fn serve(
         // The request's own deadline passed, not the notification wait's:
         // give the request up as a cancelled one and resume the wait.
         Failed(TimedOut, next, queued) -> {
-          case next.port {
-            Some(port) -> send_command(port, cancellation_frame(id))
-            None -> Nil
-          }
           process.send(reply, Error(TimedOut))
-          serve_queued(abandon(next, id), queued, resume)
+          serve_queued(withdraw(next, id), queued, resume)
         }
         Failed(failure, ..) as failed -> {
           process.send(reply, Error(failure))
@@ -693,24 +701,12 @@ fn await_response(
         Error(detail) -> Failed(Malformed(detail), state, queued)
         Ok(Some(found)) if found == id ->
           Answered(frame, State(..state, frames: rest), queued)
-        Ok(Some(found)) ->
-          case list.contains(state.abandoned, found) {
-            // The answer to a request its caller gave up on.
-            True ->
-              await_response(
-                forget(State(..state, frames: rest), found),
-                deadline,
-                id,
-                queued,
-                selector,
-              )
-            False ->
-              Failed(
-                Malformed("the response id did not match the request"),
-                state,
-                queued,
-              )
-          }
+        Ok(Some(_)) ->
+          Failed(
+            Malformed("the response id did not match the request"),
+            state,
+            queued,
+          )
         Ok(None) ->
           case enqueue_notification(State(..state, frames: rest), frame) {
             Error(detail) -> Failed(Malformed(detail), state, queued)
@@ -731,20 +727,6 @@ fn await_response(
   }
 }
 
-fn forget(state: State, id: String) -> State {
-  State(
-    ..state,
-    abandoned: list.filter(state.abandoned, fn(found) { found != id }),
-  )
-}
-
-fn is_abandoned_response(state: State, frame: BitArray) -> Bool {
-  case response_id(frame) {
-    Ok(Some(found)) -> list.contains(state.abandoned, found)
-    _ -> False
-  }
-}
-
 fn await_notification(
   state: State,
   deadline: Int,
@@ -752,7 +734,10 @@ fn await_notification(
   queued: List(Message),
   selector: process.Selector(Message),
 ) -> Await {
+  let open = set.contains(state.open, id)
   case take_notification(state.notifications, id) {
+    // The stream was closed during the wait; the child stays usable.
+    _ if !open -> Failed(Cancelled, state, queued)
     Ok(#(frame, rest)) ->
       Answered(frame, State(..state, notifications: rest), queued)
     Error(Nil) ->
@@ -761,23 +746,10 @@ fn await_notification(
           case belongs_to(frame, id) {
             True -> Answered(frame, State(..state, frames: rest), queued)
             False ->
-              case is_abandoned_response(state, frame) {
-                True ->
-                  await_notification(
-                    State(..state, frames: rest),
-                    deadline,
-                    id,
-                    queued,
-                    selector,
-                  )
-                False ->
-                  case
-                    enqueue_notification(State(..state, frames: rest), frame)
-                  {
-                    Error(detail) -> Failed(Malformed(detail), state, queued)
-                    Ok(next) ->
-                      await_notification(next, deadline, id, queued, selector)
-                  }
+              case enqueue_notification(State(..state, frames: rest), frame) {
+                Error(detail) -> Failed(Malformed(detail), state, queued)
+                Ok(next) ->
+                  await_notification(next, deadline, id, queued, selector)
               }
           }
         [] ->
@@ -824,50 +796,21 @@ fn receive(
           process.send(reply, Nil)
           CloseRequested(ClientClosed, state, queued)
         }
-        Ok(CancelInFlight(target)) ->
-          case in_flight {
-            Some(id) if id == target -> {
-              case state.port {
-                Some(port) -> send_command(port, cancellation_frame(id))
-                None -> Nil
-              }
-              Failed(Cancelled, abandon(state, id), queued)
+        // Handled at once, also while another exchange is in progress: until
+        // the child knows, it keeps notifying a stream nobody reads.
+        Ok(GiveUp(target)) ->
+          case in_flight == Some(target), take_request(queued, target) {
+            True, _ -> Failed(Cancelled, withdraw(state, target), queued)
+            // It leaves the queue unwritten.
+            False, Ok(#(reply, queued)) -> {
+              process.send(reply, Error(CancelledUnsent))
+              receive(state, deadline, queued, continue, in_flight, selector)
             }
-            // A request that is still waiting leaves the queue unwritten;
-            // the id of one already answered is remembered.
-            _ ->
-              case take_request(queued, target) {
-                Ok(#(reply, queued)) -> {
-                  process.send(reply, Error(CancelledUnsent))
-                  receive(
-                    state,
-                    deadline,
-                    queued,
-                    continue,
-                    in_flight,
-                    selector,
-                  )
-                }
-                Error(Nil) ->
-                  receive(
-                    abandon(state, target),
-                    deadline,
-                    queued,
-                    continue,
-                    in_flight,
-                    selector,
-                  )
-              }
+            False, Error(Nil) -> continue(give_up(state, target), queued)
           }
         Ok(CallerDown) ->
           case in_flight {
-            Some(id) -> {
-              case state.port {
-                Some(port) -> send_command(port, cancellation_frame(id))
-                None -> Nil
-              }
-              Failed(Cancelled, abandon(state, id), queued)
-            }
+            Some(id) -> Failed(Cancelled, withdraw(state, id), queued)
             None -> Failed(TimedOut, state, queued)
           }
         Ok(Request(bytes, id, request_deadline, _, reply))
@@ -925,7 +868,8 @@ fn collect(state: State, chunk: BitArray) -> Result(State, String) {
       }
     }),
   )
-  let combined = list.append(state.frames, frames)
+  let combined =
+    list.append(state.frames, list.filter(frames, expected(state, _)))
   case list.length(combined) > max_buffered_frames {
     True -> Error("the frame buffer exceeded its bound")
     False -> Ok(State(..state, framer: framer, frames: combined))
@@ -961,7 +905,7 @@ fn reset(state: State) -> State {
     framer: new_framer(state.max_frame_bytes),
     frames: [],
     notifications: [],
-    closed_subscriptions: [],
+    open: set.new(),
     abandoned: [],
   )
 }
@@ -1020,16 +964,17 @@ fn response_id(frame: BitArray) -> Result(Option(String), String) {
 }
 
 fn belongs_to(frame: BitArray, id: String) -> Bool {
-  case parse(frame) {
-    Error(_) -> False
-    Ok(value) ->
-      decode.run(
-        value,
-        decode.at(
-          ["params", "_meta", "io.modelcontextprotocol/subscriptionId"],
-          decode.string,
-        ),
-      )
-      == Ok(id)
-  }
+  subscription_id(frame) == Ok(id)
+}
+
+fn subscription_id(frame: BitArray) -> Result(String, Nil) {
+  use value <- result.try(parse(frame) |> result.replace_error(Nil))
+  decode.run(
+    value,
+    decode.at(
+      ["params", "_meta", "io.modelcontextprotocol/subscriptionId"],
+      decode.string,
+    ),
+  )
+  |> result.replace_error(Nil)
 }
