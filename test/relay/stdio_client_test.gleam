@@ -736,6 +736,39 @@ pub fn stream_closed_during_a_read_reports_its_end_test() {
   client.close(peer)
 }
 
+pub fn client_closed_during_a_read_reports_the_end_of_the_stream_test() {
+  let peer = connect()
+  let assert Ok(stream) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      client.close(peer)
+    })
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(stream, duration.seconds(3)) |> reason_support.of
+}
+
+// Closing an old stream again must not make the client forget a call that was
+// cancelled and not answered: its late answer would then close the child.
+pub fn streams_closed_again_do_not_displace_a_cancelled_call_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    |> client.connect
+  let streams =
+    list.repeat(Nil, 512)
+    |> list.map(fn(_) {
+      let assert Ok(stream) =
+        client.listen(peer, [subscriptions.ToolsListChanged])
+      client.close_subscription(stream)
+      stream
+    })
+  cancel_a_call(peer, "keep", 200)
+  list.each(streams, client.close_subscription)
+  assert answer(peer, "flush") == "flushed"
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
 pub fn unread_stream_ends_at_its_deadline_test() {
   let peer = connect()
   let assert Ok(stream) =
