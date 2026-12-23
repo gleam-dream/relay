@@ -900,3 +900,41 @@ pub fn an_annotation_that_mcp_does_not_allow_panics_test() {
     },
   )
 }
+
+/// The type behind a reference is unknown here, so a call could fail later.
+pub fn an_annotation_on_a_reference_panics_test() {
+  let reference = value.Object([#("$ref", value.String("#/$defs/region"))])
+  list.each(
+    [
+      reference,
+      value.Object([
+        #(
+          "anyOf",
+          value.Array([
+            reference,
+            value.Object([#("type", value.String("null"))]),
+          ]),
+        ),
+      ]),
+    ],
+    fn(region) {
+      let definition =
+        order()
+        |> tool.with_input_schema(
+          value.Object([
+            #("type", value.String("object")),
+            #("properties", value.Object([#("region", region)])),
+          ]),
+        )
+      let assert Error(message) =
+        rescue(fn() {
+          tool.with_parameter_header(
+            definition,
+            at: ["region"],
+            header: "Region",
+          )
+        })
+      assert string.contains(message, "$ref")
+    },
+  )
+}
