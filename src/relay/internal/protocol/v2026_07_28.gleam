@@ -136,31 +136,36 @@ fn ffi_exact_to_value(
 ) -> Result(Value, Nil)
 
 /// Converts a value parsed by `ffi_decode_json_exact` to the ordinary
-/// Erlang form, numbers as integers or floats.
+/// Erlang form, numbers as integers or floats. Fails when a number fits no
+/// float.
 @external(erlang, "relay_ffi", "exact_to_native")
-fn ffi_exact_to_native(term: Dynamic) -> Dynamic
+fn ffi_exact_to_native(term: Dynamic) -> Result(Dynamic, Nil)
 
 /// Decodes a JSON-RPC frame once. Numbers are kept as their source text, so
 /// `tools/call` arguments and `inputResponses` become exact JSON Blueprint
 /// values; those two members are then `null` in the returned envelope, and
-/// every other number in it becomes an ordinary integer or float.
+/// every other number in it becomes an ordinary integer or float. A frame
+/// where such a number fits no float is refused.
 fn ffi_decode_frame(bytes: BitArray) -> Result(#(Dynamic, Extracted), Nil) {
-  ffi_decode_json_exact(bytes) |> result.map(split_frame)
+  ffi_decode_json_exact(bytes) |> result.try(split_frame)
 }
 
-fn split_frame(root: Dynamic) -> #(Dynamic, Extracted) {
+fn split_frame(root: Dynamic) -> Result(#(Dynamic, Extracted), Nil) {
   let limits =
     number.limits(
       max_token_bytes: 1024,
       max_significant_digits: 100,
       max_exponent: 1000,
     )
+  let native = fn(term, extracted) {
+    ffi_exact_to_native(term) |> result.map(fn(native) { #(native, extracted) })
+  }
   let no_extraction = Extracted(Ok(value.Object([])), Error(Nil))
   case object_fields(root) {
-    Error(Nil) -> #(ffi_exact_to_native(root), no_extraction)
+    Error(Nil) -> native(root, no_extraction)
     Ok(fields) ->
       case dict.get(fields, "params") |> result.try(object_fields) {
-        Error(Nil) -> #(ffi_exact_to_native(root), no_extraction)
+        Error(Nil) -> native(root, no_extraction)
         Ok(params) -> {
           let method =
             dict.get(fields, "method")
@@ -189,10 +194,7 @@ fn split_frame(root: Dynamic) -> #(Dynamic, Extracted) {
           let envelope =
             dict.insert(fields, "params", object_dynamic(params))
             |> object_dynamic
-          #(
-            ffi_exact_to_native(envelope),
-            Extracted(arguments, input_responses),
-          )
+          native(envelope, Extracted(arguments, input_responses))
         }
       }
   }
