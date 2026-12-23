@@ -5,8 +5,9 @@
 import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/result
+import gleam/string
 import gleam/time/duration
 import http_gun/cancellation
 import http_gun/deadline
@@ -501,5 +502,171 @@ pub fn cancelled_queued_requests_are_never_written_however_many_test() {
   })
   let assert Ok(True) = process.receive(held, 5000)
   assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+// --- one owner for calls and streams -----------------------------------------
+
+fn connect_with(argument: String) -> client.Client {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", argument])
+    |> client.connect
+  peer
+}
+
+fn listen(peer: client.Client) -> client.Subscription {
+  let assert Ok(subscription) =
+    client.listen(peer, [
+      subscriptions.ToolsListChanged,
+      subscriptions.PromptsListChanged,
+    ])
+  subscription
+}
+
+fn ask(peer: client.Client, name: String, argument: Int) -> String {
+  let assert Ok(client.Succeeded(blocks, _)) =
+    client.call(peer, scripted(name), argument)
+  content.text_of(blocks)
+}
+
+// Reads what is buffered: how many notifications, and what came after them.
+fn drain(
+  subscription: client.Subscription,
+  read: Int,
+) -> #(Int, Result(Nil, client.Reason)) {
+  case client.next_notification(subscription, duration.milliseconds(100)) {
+    Ok(Some(_)) -> drain(subscription, read + 1)
+    Ok(None) -> #(read, Ok(Nil))
+    Error(error) -> #(read, Error(client.reason(error)))
+  }
+}
+
+pub fn stream_keeps_256_unread_notifications_test() {
+  let peer = connect()
+  let first = listen(peer)
+  let last = listen(peer)
+  assert ask(peer, "flood", 256) == "flooded"
+  assert drain(first, 0) == #(256, Ok(Nil))
+  assert drain(last, 0) == #(1, Ok(Nil))
+  client.close(peer)
+}
+
+pub fn stream_past_its_bound_ends_alone_test() {
+  let peer = connect()
+  let first = listen(peer)
+  let last = listen(peer)
+  assert ask(peer, "flood", 600) == "flooded"
+  let assert #(256, Error(client.MalformedResponse(detail))) = drain(first, 0)
+  assert string.contains(detail, "256")
+  assert next_reason(first) == client.ConnectionClosed(client.Completed)
+  // The other stream and the calls go on, and the child was told once.
+  assert drain(last, 0) == #(1, Ok(Nil))
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn unread_notifications_survive_the_child_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+    client.call(peer, scripted("flood-exit"), 3) |> reason_support.of
+  assert drain(stream, 0)
+    == #(3, Error(client.ConnectionClosed(client.Completed)))
+  client.close(peer)
+}
+
+pub fn answer_that_names_no_exchange_is_dropped_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", [
+      "-c",
+      "import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    for i in ['stray', r['id']]:\n        print(json.dumps({'jsonrpc': '2.0', 'id': i, 'result': {'resultType': 'complete', 'content': [{'type': 'text', 'text': i}]}}), flush=True)\n",
+    ])
+    |> client.connect
+  assert answer(peer, "first") != "stray"
+  assert answer(peer, "second") != "stray"
+  client.close(peer)
+}
+
+pub fn timed_out_call_ends_only_itself_test() {
+  let peer = connect()
+  assert answer(peer, "count") == "0"
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.call(scripted("late"), 0)
+    |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn timed_out_listen_ends_only_itself_test() {
+  let peer = connect_with("silent")
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+    |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn notification_after_a_wait_ran_out_is_kept_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  let held = process.new_subject()
+  let _ =
+    process.spawn(fn() { process.send(held, ask(peer, "hold-notify", 1500)) })
+  process.sleep(100)
+  let started = monotonic_ms()
+  let assert Ok(None) =
+    client.next_notification(stream, duration.milliseconds(100))
+  // A call in flight does not delay the end of the wait.
+  assert monotonic_ms() - started < 1000
+  let assert Ok("held") = process.receive(held, 4000)
+  assert drain(stream, 0) == #(1, Ok(Nil))
+  client.close(peer)
+}
+
+pub fn refused_listen_reports_the_servers_error_test() {
+  let peer = connect_with("refuse")
+  let assert Error(client.RpcError(-32_601, "no streams here", _)) =
+    client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+pub fn invalid_output_before_the_first_call_is_reported_test() {
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
+    |> client.connect
+  process.sleep(300)
+  let assert Error(client.MalformedResponse(_)) =
+    client.discover(peer) |> reason_support.of
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.discover(peer) |> reason_support.of
+  client.close(peer)
+}
+
+// One call in flight, one waiting, and the others refused, also when they all
+// arrive at once.
+pub fn pending_limit_counts_calls_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.with_max_pending_calls(1)
+    |> client.connect
+  let results = process.new_subject()
+  list.repeat(Nil, 6)
+  |> list.each(fn(_) {
+    process.spawn(fn() {
+      client.call(peer, scripted("hold"), 200)
+      |> result.is_ok
+      |> process.send(results, _)
+    })
+  })
+  let done =
+    list.repeat(Nil, 6)
+    |> list.map(fn(_) {
+      let assert Ok(done) = process.receive(results, 4000)
+      done
+    })
+  assert list.count(done, fn(ok) { ok }) == 2
   client.close(peer)
 }

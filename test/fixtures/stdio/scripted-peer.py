@@ -9,9 +9,15 @@ Tools, all returning one text block:
 - exit: exits without answering.
 - keep: is not answered, also when it is cancelled.
 - flush: answers every kept call, then itself.
+- flood {"ms": n}: sends n notifications for the first stream, then one for
+  the last, then answers.
+- hold-notify {"ms": n}: as hold, and notifies the first stream before it
+  answers.
+- flood-exit {"ms": n}: sends n notifications for the first stream and exits.
 Any other cancelled request is answered late. subscriptions/listen is
 acknowledged and never notified; with the argument "silent" it is not
-acknowledged either, and with "quiet" its cancellation is not answered.
+acknowledged either, and with "quiet" its cancellation is not answered,
+and with "refuse" it is answered with an error.
 """
 
 import json
@@ -24,10 +30,17 @@ kept = []
 streams = set()
 silent = "silent" in sys.argv
 quiet = "quiet" in sys.argv
+refuse = "refuse" in sys.argv
+opened = []
 
 
 def send(message):
     print(json.dumps(message), flush=True)
+
+
+def notify(subscription, method="notifications/tools/list_changed"):
+    meta = {"io.modelcontextprotocol/subscriptionId": subscription}
+    send({"jsonrpc": "2.0", "method": method, "params": {"_meta": meta}})
 
 
 def text(request_id, value):
@@ -53,7 +66,11 @@ for line in sys.stdin:
             text(params["requestId"], "late")
     elif method == "subscriptions/listen" and silent:
         pass
+    elif method == "subscriptions/listen" and refuse:
+        error = {"code": -32601, "message": "no streams here"}
+        send({"jsonrpc": "2.0", "id": request["id"], "error": error})
     elif method == "subscriptions/listen":
+        opened.append(request["id"])
         if quiet:
             streams.add(request["id"])
         send(
@@ -84,5 +101,18 @@ for line in sys.stdin:
             for request_id in kept:
                 text(request_id, "kept")
             text(request["id"], "flushed")
+        elif name == "flood":
+            for _ in range(params["arguments"]["ms"]):
+                notify(opened[0])
+            notify(opened[-1], "notifications/prompts/list_changed")
+            text(request["id"], "flooded")
+        elif name == "hold-notify":
+            time.sleep(params["arguments"]["ms"] / 1000)
+            notify(opened[0])
+            text(request["id"], "held")
+        elif name == "flood-exit":
+            for _ in range(params["arguments"]["ms"]):
+                notify(opened[0])
+            sys.exit(0)
         elif name == "exit":
             sys.exit(0)

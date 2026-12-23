@@ -235,6 +235,9 @@ fn connect_url(url: String) -> client.Client {
   peer
 }
 
+@external(erlang, "relay_ffi", "mailbox_size")
+fn mailbox_size(pid: process.Pid) -> Int
+
 fn runner_config() -> client.Config {
   client.stdio("./test/fixtures/stdio/relay-stdio", [])
 }
@@ -682,6 +685,33 @@ pub fn in_process_listen_ends_when_its_view_is_cancelled_test() {
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500
+  client.close(peer)
+}
+
+pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
+  let peer = testing.connect(local_server(process.new_subject()), Nil)
+  let before = mailbox_size(process.self())
+  list.repeat(Nil, 100)
+  |> list.each(fn(_) {
+    let assert Ok(_) = client.call(peer, echo_definition(), "Ada")
+  })
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(100)))
+    |> client.call(slow_definition(), "late")
+    |> reason_support.of
+  process.sleep(300)
+  assert mailbox_size(process.self()) == before
+  client.close(peer)
+}
+
+pub fn in_process_closed_stream_reports_its_end_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close_subscription(subscription)
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(subscription, duration.milliseconds(200))
+    |> reason_support.of
   client.close(peer)
 }
 
