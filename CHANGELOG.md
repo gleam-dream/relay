@@ -14,6 +14,11 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Fixed
 
+- The HTTP server no longer answers a call with a progress notification and
+  status 200. When a buffered call ends without its response, for example
+  because the output exceeded `with_max_response_bytes`, the client now
+  receives 504.
+
 - A stdio or in-process call after `close` fails at once with
   `ConnectionClosed(NotSent)`. It used to wait for its timeout on stdio and to
   crash the caller in process.

@@ -66,6 +66,9 @@ fn abort_connection(connection: HeldConnection) -> BitArray
 @external(erlang, "relay_ffi", "stop_supervisor")
 fn stop_supervisor(pid: process.Pid) -> Nil
 
+@external(erlang, "erlang", "suspend_process")
+fn suspend_process(pid: process.Pid) -> Bool
+
 type HeldConnection
 
 type SlowNotice {
@@ -491,6 +494,87 @@ pub fn response_over_the_limit_is_not_sent_test() {
   should.not_equal(status, 200)
   string.contains(text(capped_body), "supportedVersions") |> should.be_false
   http.stop(listener)
+}
+
+/// A progress notification is not a response: a buffered call whose result
+/// exceeds the limit answers 504, whether or not it reported progress first.
+pub fn buffered_overflow_after_progress_is_not_a_success_test() {
+  let oversized =
+    tool.define("oversized", no_input(), codec.string())
+    |> tool.handle_call(fn(call, _input) {
+      tool.report_progress(call, 1.0, None, None)
+      // The endpoint reads the progress before the result is refused.
+      process.sleep(50)
+      Ok(tool.complete(string.repeat("x", 5000)))
+    })
+  let handler =
+    mounted(
+      http.new(server.new([oversized])) |> http.with_max_response_bytes(1000),
+    )
+  let request =
+    testing.request("tools/call", [#("name", json.string("oversized"))])
+    |> request.set_body(progress_call_envelope("oversized"))
+
+  let response = http.handle(handler, request)
+
+  testing.body_text(response)
+  |> should.equal("Relay response timed out or exceeded its limit")
+  response.status |> should.equal(504)
+}
+
+/// The same holds when the output ends before the endpoint first reads it,
+/// with or without a notification in it.
+pub fn buffered_overflow_before_the_first_read_is_not_a_success_test() {
+  use reports_progress <- list.each([True, False])
+  let oversized =
+    tool.define("oversized", no_input(), codec.string())
+    |> tool.handle_call(fn(call, _input) {
+      case reports_progress {
+        True -> tool.report_progress(call, 1.0, None, None)
+        False -> Nil
+      }
+      Ok(tool.complete(string.repeat("x", 5000)))
+    })
+  let label = "first-read-" <> string.inspect(reports_progress)
+  let handler =
+    // The process that builds the context also reads the output. The runtime
+    // runs the observer before it accepts the request, so the reader sleeps
+    // until the output has ended.
+    http.new_with_context(server.new([oversized]), fn(_) {
+      let reader = process.self()
+      let _ =
+        sinal.observe(telemetry.request_admitted_event(), fn(_, meta) {
+          case meta.listener == Some(label) {
+            True -> suspend_for(reader, 100)
+            False -> Nil
+          }
+        })
+      Ok(Nil)
+    })
+    |> http.with_label(label)
+    |> http.with_max_response_bytes(1000)
+    |> mounted
+  let request =
+    testing.request("tools/call", [#("name", json.string("oversized"))])
+    |> request.set_body(progress_call_envelope("oversized"))
+
+  let response = http.handle(handler, request)
+
+  testing.body_text(response)
+  |> should.equal("Relay response timed out or exceeded its limit")
+  response.status |> should.equal(504)
+}
+
+/// Returns once `pid` is suspended; it resumes when the helper exits.
+fn suspend_for(pid: process.Pid, milliseconds: Int) -> Nil {
+  let suspended = process.new_subject()
+  process.spawn_unlinked(fn() {
+    let _ = suspend_process(pid)
+    process.send(suspended, Nil)
+    process.sleep(milliseconds)
+  })
+  let assert Ok(Nil) = process.receive(suspended, 1000)
+  Nil
 }
 
 pub fn live_sse_progress_burst_disconnect_cancels_worker_test() {
