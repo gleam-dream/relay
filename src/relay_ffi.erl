@@ -553,10 +553,11 @@ resolve_stdio_executable(Cmd) ->
 client_port_loop(Port, GleamSubject, ParentMon) ->
     receive
         {Port, {data, Data}} ->
-            gleam@erlang@process:send(GleamSubject, {port_data, Data}),
+            gleam@erlang@process:send(GleamSubject, Data),
             client_port_loop(Port, GleamSubject, ParentMon);
+        %% The owner monitors this process, so its exit reports the child's.
         {Port, {exit_status, _}} ->
-            gleam@erlang@process:send(GleamSubject, port_exited);
+            ok;
         {command, Bytes} ->
             Port ! {self(), {command, Bytes}},
             client_port_loop(Port, GleamSubject, ParentMon);

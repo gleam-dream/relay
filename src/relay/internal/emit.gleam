@@ -113,6 +113,10 @@ pub fn client_call(duration_ms: Int, meta: telemetry.ClientCallMeta) -> Nil {
   )
 }
 
+pub fn client_output_rejected(meta: telemetry.ClientOutputRejectedMeta) -> Nil {
+  sinal.emit(telemetry.client_output_rejected_event(), Nil, meta)
+}
+
 pub fn arguments_rejected(
   error: codec.DecodeError,
   invocation_id: Int,

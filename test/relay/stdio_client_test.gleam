@@ -17,7 +17,9 @@ import relay/content
 import relay/internal/transport/stdio_client
 import relay/reason_support
 import relay/subscriptions
+import relay/telemetry
 import relay/tool
+import sinal
 
 @external(erlang, "relay_ffi", "monotonic_time_ms")
 fn monotonic_ms() -> Int
@@ -637,16 +639,57 @@ pub fn refused_listen_reports_the_servers_error_test() {
   client.close(peer)
 }
 
+// Nothing is sent to a child whose output cannot be trusted, and the calls say
+// so. The reason is an event, because no call was there to receive it.
 pub fn invalid_output_before_the_first_call_sends_nothing_test() {
+  let rejected = process.new_subject()
+  let attachment =
+    sinal.observe(telemetry.client_output_rejected_event(), fn(_, meta) {
+      case meta.client == Some("idle-output") {
+        True -> process.send(rejected, meta.detail)
+        False -> Nil
+      }
+    })
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
+    client.stdio("/bin/sh", ["-c", "echo starting; echo now; cat >/dev/null"])
+    |> client.with_label("idle-output")
     |> client.connect
-  process.sleep(300)
+  let assert Ok(detail) = process.receive(rejected, 2000)
+  assert string.contains(detail, "JSON")
   let assert Error(client.ConnectionClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.discover(peer) |> reason_support.of
+  // The second bad line follows a connection that is already closed.
+  let assert Error(Nil) = process.receive(rejected, 100)
+  let assert Ok(Nil) = sinal.detach(attachment)
+  client.close(peer)
+}
+
+// Observers are application code, and run apart from the owner.
+pub fn slow_observer_of_rejected_output_holds_nobody_test() {
+  let entered = process.new_subject()
+  let attachment =
+    sinal.observe(telemetry.client_output_rejected_event(), fn(_, meta) {
+      case meta.client == Some("slow-observer") {
+        True -> {
+          process.send(entered, Nil)
+          process.sleep(1500)
+        }
+        False -> Nil
+      }
+    })
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
+    |> client.with_label("slow-observer")
+    |> client.connect
+  let assert Ok(Nil) = process.receive(entered, 2000)
+  let started = monotonic_ms()
   let assert Error(client.ConnectionClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
   client.close(peer)
+  assert monotonic_ms() - started < 1000
+  let assert Ok(Nil) = sinal.detach(attachment)
 }
 
 pub fn stream_closed_during_a_read_reports_its_end_test() {
@@ -720,6 +763,7 @@ pub fn connecting_ends_at_its_timeout_test() {
       timeout_ms: 100,
       max_frame_bytes: 1000,
       max_pending: 1,
+      rejected: fn(_) { Nil },
     )
   assert monotonic_ms() - started < 1000
   process.sleep(1600)

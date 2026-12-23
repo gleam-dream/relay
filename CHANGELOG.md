@@ -46,6 +46,14 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   call in flight and close the child.
 - After a stdio child exits, a stream first returns its unread notifications and
   then reports its end.
+- Output of a stdio child that is not MCP closes the connection at once, also
+  while no call is running. A call in progress fails with `MalformedResponse`, as
+  before. Later calls fail with `ConnectionClosed(NotSent)`, and the new event
+  `telemetry.client_output_rejected_event` names the reason.
+- Listens that wait behind a stdio call count against `with_max_pending_calls`.
+  One more fails with `TooManyPendingCalls`; before, only calls counted.
+- A stdio or in-process stream ends at its view's deadline even when nobody reads
+  it.
 
 ### Fixed
 
@@ -89,6 +97,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A `next_notification` that ran out during a stdio call no longer takes a later
   notification with it, and it returns on time.
 - In-process calls no longer leave a message in the mailbox of their caller.
+- An in-process call or listen keeps its deadline while a
+  `server.with_tool_access` callback is slow. It used to wait for the callback.
 - Reading an in-process stream after `close_subscription` fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`.
 - A server at its exchange limit still accepts `notifications/cancelled`.

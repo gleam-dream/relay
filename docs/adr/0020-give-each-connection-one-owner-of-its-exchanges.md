@@ -6,9 +6,15 @@
 
 One process owns every call and listen stream of a stdio child or an
 in-process runtime. It keeps a table of exchanges, and each event is one step
-on that table: a request, a frame, a deadline, a cancellation, the exit of a
-caller, or the loss of the peer. The owner never waits for the peer. It keeps
-all deadlines, and a caller stops only on the owner's answer or exit.
+on that table: a request, a frame, a refusal, a deadline, a cancellation, the
+exit of a caller, or the loss of the peer. The owner never waits for the peer:
+writing a request returns nothing, and an in-process runtime that does not admit
+it says so with an event. Access callbacks of the application run in that
+runtime, so a slow one delays only the requests behind it. The owner keeps all
+deadlines, and a caller stops only on the owner's answer or exit.
+
+Where an exchange is in the table says whether its request was sent. A request
+that still waits for its turn ends as not sent, whatever ended it.
 
 Three rules follow for a client:
 
@@ -22,7 +28,9 @@ Three rules follow for a client:
 
 Output that is not valid JSON-RPC, a response id that is not a string, and a
 frame past the byte limit still close the child, because nothing after them on
-the pipe can be trusted. When no caller was waiting, the next call reports why.
+the pipe can be trusted. A call in flight reports why. Later calls were never
+sent and say only that; the event `[relay, client, output_rejected]` names the
+reason in every case.
 
 This supersedes the decision in
 [ADR 0006](0006-own-subscription-activation-and-listener-shutdown.md) that a
@@ -55,8 +63,12 @@ again after an overflow loses nothing.
 - Memory is bounded for each stream, not for each client.
 - Notifications that were unread when the child exited are still delivered,
   before the stream reports its end.
-- On stdio one call is in flight at a time, as before. An opening listen does
-  not hold up calls.
+- On stdio one call is in flight at a time, as before. It holds up the calls and
+  the listens behind it, and both count against `with_max_pending_calls`. An
+  opening listen holds up nothing.
+- A stream ends at its view's deadline even when nobody reads it. A cancelled
+  token is noticed only by a call that waits or reads, because HTTP Gun's token
+  has nothing to wait on.
 - HTTP stays apart: each request has its own connection, which HTTP Gun and the
   caller already own.
 
@@ -71,6 +83,10 @@ again after an overflow loses nothing.
   and answer the next call.
 - `notification_after_a_wait_ran_out_is_kept_test` and
   `refused_listen_reports_the_servers_error_test` cover the two lost answers.
+- `in_process_slow_access_policy_holds_nobody_else_test` blocks the access policy
+  for longer than a read and a call may take.
+- `invalid_output_before_the_first_call_sends_nothing_test` checks the evidence
+  and the event.
 - `in_process_calls_leave_nothing_in_the_callers_mailbox_test` counts what 100
   calls and a timed-out one leave behind.
 - An in-process client has no public way to send 257 notifications, so the

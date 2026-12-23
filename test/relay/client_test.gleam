@@ -644,6 +644,28 @@ pub fn in_process_work_that_already_ended_starts_no_handler_test() {
   client.close(peer)
 }
 
+// Nothing listens on this port, so a request that was tried would fail to
+// connect instead.
+pub fn http_work_that_already_ended_is_not_sent_test() {
+  let assert Ok(config) = client.http("http://127.0.0.1:1/mcp")
+  let assert Ok(peer) = client.connect(config)
+  let wanted = [subscriptions.ToolsListChanged]
+  let expired =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, echo_definition(), "expired") |> reason_support.of
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.listen(expired, wanted) |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, echo_definition(), "cancelled") |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, wanted) |> reason_support.of
+  client.close(peer)
+}
+
 pub fn in_process_overload_is_too_many_pending_calls_test() {
   let peer = testing.connect(server.new([]), Nil)
   let listen = fn() { client.listen(peer, [subscriptions.ToolsListChanged]) }

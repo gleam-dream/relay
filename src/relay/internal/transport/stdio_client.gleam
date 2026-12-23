@@ -20,13 +20,7 @@ import relay/internal/stdio_frames.{
 }
 
 pub type Client =
-  exchanges.Owner(String, Output)
-
-/// What the process that owns the child's port reports.
-pub type Output {
-  PortData(BitArray)
-  PortExited
-}
+  exchanges.Owner(String, BitArray)
 
 /// What to launch: the executable, its arguments, and the variables added
 /// to the child's allow-listed environment.
@@ -43,7 +37,7 @@ fn start_port(
   executable: String,
   args: List(String),
   environment: List(#(String, String)),
-  subject: Subject(Output),
+  output: Subject(BitArray),
 ) -> Result(Pid, String)
 
 @external(erlang, "relay_ffi", "send_stdio_client_command")
@@ -52,64 +46,63 @@ fn send_command(port: Pid, bytes: BitArray) -> Nil
 @external(erlang, "relay_ffi", "close_stdio_client_port")
 fn close_port_owner(port: Pid) -> Nil
 
-/// Starts the child. `command` returns what to launch; the executable is
-/// launched directly, never through a shell, with an allow-listed
-/// environment and the command's own variables. One call is in flight at a
-/// time, and at most `max_pending` wait behind it.
+/// Starts the child. The process that owns its port sends the child's output to
+/// the owner and exits with the child, after the last output. `command` returns
+/// what to launch; the executable is launched directly, never through a shell,
+/// with an allow-listed environment and the command's own variables. One call
+/// is in flight at a time, and at most `max_pending` requests wait behind it.
+/// `rejected` learns why output that is not MCP closed the child. It runs in
+/// the owner, so it must not wait.
 pub fn connect(
   command: fn() -> Command,
   timeout_ms timeout_ms: Int,
   max_frame_bytes max_frame_bytes: Int,
   max_pending max_pending: Int,
+  rejected rejected: fn(String) -> Nil,
 ) -> Result(Client, Nil) {
-  use owner <- result.try(exchanges.start(max_waiting: Some(max_pending)))
-  let output = exchanges.input(owner)
-  let opened =
-    exchanges.attach(owner, timeout_ms, fn() {
+  exchanges.start(
+    max_waiting: Some(max_pending),
+    timeout_ms: timeout_ms,
+    open: fn(output) {
       let Command(executable, arguments, environment) = command()
       start_port(executable, arguments, environment, output)
-      |> result.map(link(_, max_frame_bytes))
+      |> result.map(link(_, max_frame_bytes, rejected))
       |> result.replace_error(Nil)
-    })
-  case opened {
-    Ok(Nil) -> Ok(owner)
-    Error(Nil) -> {
-      exchanges.close(owner)
-      Error(Nil)
-    }
-  }
+    },
+  )
 }
 
-fn link(port: Pid, max_frame_bytes: Int) -> Link(String, Output) {
+fn link(
+  port: Pid,
+  max_frame_bytes: Int,
+  rejected: fn(String) -> Nil,
+) -> Link(String, BitArray) {
   exchanges.Link(
+    peer: port,
     write: fn(_, frame) {
-      Ok(send_command(port, bit_array.append(frame, <<"\n">>)))
+      send_command(port, bit_array.append(frame, <<"\n">>))
     },
     cancel: fn(id) { send_command(port, cancellation_frame(id)) },
     close: fn() { close_port_owner(port) },
+    violated: rejected,
     reader: reader(new_framer(max_frame_bytes)),
   )
 }
 
-fn reader(framer: Framer) -> Reader(String, Output) {
-  exchanges.Reader(fn(output) {
-    case output {
-      PortExited -> #([exchanges.Gone], reader(framer))
-      PortData(chunk) -> {
-        let #(framer, found) = feed_framer(framer, chunk)
-        let events =
-          list.filter_map(found, fn(found) {
-            case found {
-              Frame(frame) -> event(frame)
-              FrameOversized(..) ->
-                Ok(exchanges.Broken("a response frame exceeds the byte limit"))
-              InvalidTrailingBytes(_) ->
-                Ok(exchanges.Broken("a response ended with unterminated data"))
-            }
-          })
-        #(events, reader(framer))
-      }
-    }
+fn reader(framer: Framer) -> Reader(String, BitArray) {
+  exchanges.Reader(fn(chunk) {
+    let #(framer, found) = feed_framer(framer, chunk)
+    let events =
+      list.filter_map(found, fn(found) {
+        case found {
+          Frame(frame) -> event(frame)
+          FrameOversized(..) ->
+            Ok(exchanges.Broken("a response frame exceeds the byte limit"))
+          InvalidTrailingBytes(_) ->
+            Ok(exchanges.Broken("a response ended with unterminated data"))
+        }
+      })
+    #(events, reader(framer))
   })
 }
 

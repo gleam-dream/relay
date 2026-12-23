@@ -421,7 +421,8 @@ pub fn with_http_client(config: Config, client: http_gun.Client) -> Config {
   Config(..config, http_client: Some(client))
 }
 
-/// How many calls may wait for a stdio child at once.
+/// How many calls and opening listens may wait for a stdio child at once.
+/// One more fails with `TooManyPendingCalls`.
 pub fn with_max_pending_calls(config: Config, count: Int) -> Config {
   Config(..config, max_pending_calls: count)
 }
@@ -941,17 +942,6 @@ fn budget(client: Client, call: Correlation) -> Budget {
     correlation: call,
     max_bytes: client.config.max_response_bytes,
   )
-}
-
-// Work whose caller gave it up, or whose time ran out, starts on no transport.
-fn still_wanted(budget: Budget) -> Result(Nil, Error) {
-  let limit = wait.Limit(Some(budget.opening_deadline), budget.cancellation)
-  case wait.ended(limit) {
-    None -> Ok(Nil)
-    Some(wait.Cancelled) ->
-      Error(Failed(Cancelled(NotSent), budget.correlation))
-    Some(_) -> Error(Failed(TimedOut(NotSent), budget.correlation))
-  }
 }
 
 fn remaining_ms(budget: Budget) -> Int {
@@ -1532,6 +1522,12 @@ fn stdio_peer(
     timeout_ms: ms(config.connect_timeout),
     max_frame_bytes: config.max_response_bytes,
     max_pending: config.max_pending_calls,
+    // Observers are application code, so they must not run in the owner.
+    rejected: fn(detail) {
+      let meta = telemetry.ClientOutputRejectedMeta(detail, config.label)
+      let _ = process.spawn_unlinked(fn() { emit.client_output_rejected(meta) })
+      Nil
+    },
   )
   |> result.map(owned_peer(_, fn(out: Outgoing) { out.id }))
   |> result.replace_error(setup_error(ConnectFailed))
@@ -1561,79 +1557,58 @@ fn owned_peer(
         key,
         out.body,
         until: budget.opening_deadline,
+        lifetime: option.map(budget.deadline, fn(at) {
+          monotonic_ms() + ms(deadline.remaining(at))
+        }),
         cancellation: budget.cancellation,
       )
-      |> result.map(fn(first) {
-        #(
-          first,
-          owned_connection_stream(
-            budget,
-            next: fn(until) {
-              exchanges.next(
-                owner,
-                key,
-                until: until,
-                cancellation: budget.cancellation,
-              )
-              |> result.map_error(exchange_failure(_, budget.correlation))
-            },
-            close: fn() { exchanges.give_up(owner, key) },
-          ),
-        )
-      })
+      |> result.map(fn(first) { #(first, exchange_stream(owner, key, budget)) })
       |> result.map_error(exchange_failure(_, budget.correlation))
     },
     close: fn() { exchanges.close(owner) },
   )
 }
 
-fn exchange_failure(failure: exchanges.Failure, call: Correlation) -> Error {
-  let reason = case failure {
-    exchanges.NotRunning -> ConnectionClosed(NotSent)
-    exchanges.Refused ->
-      InvalidArguments("the request exceeds the server's frame limits")
-    exchanges.Busy(limit) -> TooManyPendingCalls(limit)
-    exchanges.TimedOut -> TimedOut(MaybeSent)
-    exchanges.TimedOutUnsent -> TimedOut(NotSent)
-    exchanges.Cancelled | exchanges.ClientClosed -> Cancelled(MaybeSent)
-    exchanges.CancelledUnsent -> Cancelled(NotSent)
-    exchanges.Exited -> ConnectionClosed(MaybeSent)
-    exchanges.StreamEnded -> ConnectionClosed(Completed)
-    exchanges.Malformed(detail) -> MalformedResponse(detail)
-  }
-  Failed(reason, call)
-}
-
-// A stream over a connection Relay owns. One `next` has two limits: its own
-// wait, after which the stream stays open, and the view's deadline, which
-// ends the stream as every failure does. `next` waits until the monotonic
-// millisecond it is given.
-fn owned_connection_stream(
+// The owner ends the stream at the view's deadline and after every failure.
+fn exchange_stream(
+  owner: exchanges.Owner(key, input),
+  key: key,
   budget: Budget,
-  next next: fn(Int) -> Result(Option(BitArray), Error),
-  close close: fn() -> Nil,
 ) -> Stream {
-  let expired = Error(Failed(TimedOut(MaybeSent), budget.correlation))
   Stream(
     establish: fn() { Ok(Nil) },
     next: fn(wait_ms) {
-      let left =
-        option.map(budget.deadline, fn(at) { ms(deadline.remaining(at)) })
-      let outcome = case left {
-        Some(0) -> expired
-        Some(left) if left <= wait_ms ->
-          case next(monotonic_ms() + left) {
-            Ok(None) -> expired
-            outcome -> outcome
-          }
-        _ -> next(monotonic_ms() + wait_ms)
-      }
-      use error <- result.map_error(outcome)
-      close()
-      error
+      exchanges.next(
+        owner,
+        key,
+        until: monotonic_ms() + wait_ms,
+        cancellation: budget.cancellation,
+      )
+      |> result.map_error(exchange_failure(_, budget.correlation))
     },
-    close: close,
+    close: fn() { exchanges.give_up(owner, key) },
   )
+}
+
+fn exchange_failure(failure: exchanges.Failure, call: Correlation) -> Error {
+  let ended = fn(cause, evidence) {
+    case cause {
+      exchanges.OutOfTime -> TimedOut(evidence)
+      exchanges.GivenUp -> Cancelled(evidence)
+      exchanges.Disconnected | exchanges.Violated(_) ->
+        ConnectionClosed(evidence)
+    }
+  }
+  let reason = case failure {
+    exchanges.Unsent(cause) -> ended(cause, NotSent)
+    exchanges.Ended(exchanges.Violated(detail)) -> MalformedResponse(detail)
+    exchanges.Ended(cause) -> ended(cause, MaybeSent)
+    exchanges.Refused(exchanges.TooLarge) ->
+      InvalidArguments("the request exceeds the server's frame limits")
+    exchanges.Refused(exchanges.Busy(limit)) -> TooManyPendingCalls(limit)
+    exchanges.StreamEnded -> ConnectionClosed(Completed)
+  }
+  Failed(reason, call)
 }
 
 fn in_process_peer(
@@ -1641,39 +1616,28 @@ fn in_process_peer(
   context: context,
   max_frame_bytes: Int,
 ) -> Result(Peer, Nil) {
-  use owner <- result.try(exchanges.start(max_waiting: None))
-  let output = exchanges.input(owner)
-  use rt <- result.try(
-    runtime.start(
-      srv,
-      // The client alone limits a call and tells the runtime when it ends, so
-      // the runtime's own timer must never come first.
-      runtime.config()
-        |> runtime.with_max_frame_bytes(max_frame_bytes)
-        |> runtime.with_invocation_timeout(duration.milliseconds(
-          wait.longest_ms,
-        )),
-      fn(event) {
-        process.send(output, event)
-        Ok(Nil)
-      },
+  // The client alone limits a call and tells the runtime when it ends, so the
+  // runtime's own timer must never come first.
+  let config =
+    runtime.config()
+    |> runtime.with_max_frame_bytes(max_frame_bytes)
+    |> runtime.with_invocation_timeout(duration.milliseconds(wait.longest_ms))
+  exchanges.start(max_waiting: None, timeout_ms: 5000, open: fn(output) {
+    let sink = fn(event) {
+      process.send(output, Produced(event))
+      Ok(Nil)
+    }
+    use rt <- result.try(
+      runtime.start(srv, config, sink) |> result.replace_error(Nil),
     )
-    |> result.replace_error(Nil),
-  )
-  let link =
+    use pid <- result.map(runtime.pid(rt))
     exchanges.Link(
+      peer: pid,
       // The correlation travels in the frame's `_meta`, as on stdio, so the
       // in-process server accepts exactly what a wire server would.
       write: fn(exchange, frame) {
-        runtime.send_frame(rt, exchange, context, frame, None)
-        |> result.map_error(fn(error) {
-          case error {
-            runtime.FrameTooLarge(..) | runtime.FrameTooDeep(..) ->
-              exchanges.Refused
-            runtime.TooManyLiveExchanges(limit: limit, ..) ->
-              exchanges.Busy(limit)
-            runtime.RuntimeStopped -> exchanges.NotRunning
-          }
+        runtime.offer(rt, exchange, context, frame, refused: fn(error) {
+          process.send(output, NotAdmitted(exchange, error))
         })
       },
       cancel: runtime.exchange_closed(rt, _),
@@ -1684,21 +1648,37 @@ fn in_process_peer(
         let _ = process.spawn_unlinked(fn() { runtime.stop(rt) })
         Nil
       },
+      violated: fn(_) { Nil },
       reader: runtime_reader(),
     )
-  use Nil <- result.map(exchanges.attach(owner, 5000, fn() { Ok(link) }))
-  owned_peer(owner, fn(_) { reducer.new_exchange_id() })
+  })
+  |> result.map(owned_peer(_, fn(_) { reducer.new_exchange_id() }))
 }
 
-fn runtime_reader() -> exchanges.Reader(ExchangeId, runtime.Output) {
+/// What an in-process runtime tells the owner of its exchanges.
+type FromRuntime {
+  Produced(runtime.Output)
+  NotAdmitted(ExchangeId, runtime.FrameError)
+}
+
+fn runtime_reader() -> exchanges.Reader(ExchangeId, FromRuntime) {
   exchanges.Reader(fn(output) {
     let event = case output {
-      runtime.OutputClose(exchange) -> exchanges.Finished(exchange)
-      runtime.OutputWrite(exchange, frame) ->
+      Produced(runtime.OutputClose(exchange)) -> exchanges.Finished(exchange)
+      Produced(runtime.OutputWrite(exchange, frame)) ->
         case v2026.is_response_frame(frame) {
           True -> exchanges.Answer(exchange, frame)
           False -> exchanges.Notification(exchange, frame)
         }
+      NotAdmitted(exchange, runtime.TooManyLiveExchanges(limit: limit, ..)) ->
+        exchanges.Rejected(exchange, exchanges.Busy(limit))
+      NotAdmitted(exchange, runtime.FrameTooLarge(..))
+      | NotAdmitted(exchange, runtime.FrameTooDeep(..)) ->
+        exchanges.Rejected(exchange, exchanges.TooLarge)
+      // The runtime says this to a sender it no longer serves; its exit tells
+      // the owner the same.
+      NotAdmitted(exchange, runtime.RuntimeStopped) ->
+        exchanges.Finished(exchange)
     }
     #([event], runtime_reader())
   })
@@ -1797,14 +1777,12 @@ fn request_mirroring(
   let id = new_id()
   let started = monotonic_ms()
   let budget = budget(client, call)
-  let outcome = {
-    use Nil <- result.try(still_wanted(budget))
+  let outcome =
     client.peer.send(
       Outgoing(envelope(client, id, method, params), id, method, name, mirrored),
       budget,
     )
     |> result.try(interpret(_, id, call))
-  }
   let call_outcome = case outcome {
     Error(_) -> telemetry.CallFailed
     Ok(response) ->
@@ -2857,7 +2835,6 @@ pub fn listen(
       #("notifications", v2026.filter_to_json(subs.filter_of(notifications))),
     ])
   let budget = budget(client, call)
-  use Nil <- result.try(still_wanted(budget))
   use #(first, stream) <- result.try(client.peer.listen(
     Outgoing(body, id, "subscriptions/listen", None, Ok([])),
     budget,

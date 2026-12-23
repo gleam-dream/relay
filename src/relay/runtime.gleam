@@ -266,7 +266,8 @@ pub opaque type Message(context) {
     context: context,
     inbound: Inbound,
     correlation: Option(Correlation),
-    reply: Subject(Result(Nil, FrameError)),
+    /// Runs in the runtime, so it must not wait.
+    admitted: fn(Result(Nil, FrameError)) -> Nil,
   )
   WorkerFinished(id: Int, input: reducer.Input(context))
   WorkerProgress(
@@ -411,6 +412,12 @@ pub fn start_scoped(
   |> result.map_error(ActorStartFailed)
 }
 
+/// The process of a running runtime, to monitor it.
+@internal
+pub fn pid(runtime: Runtime(context)) -> Result(Pid, Nil) {
+  process.subject_owner(runtime.subject)
+}
+
 /// Internal nonblocking shutdown; the request owner observes actual termination.
 @internal
 pub fn shutdown(runtime: Runtime(context)) -> Nil {
@@ -551,7 +558,10 @@ fn submit(
       let reply = process.new_subject()
       process.send(
         subject,
-        ReceiveFrame(exchange, context, inbound, correlation, reply),
+        ReceiveFrame(exchange, context, inbound, correlation, process.send(
+          reply,
+          _,
+        )),
       )
       let admitted =
         process.new_selector()
@@ -564,6 +574,31 @@ fn submit(
       admitted
     }
   }
+}
+
+/// Internal seam for a transport that must not wait for the runtime: submits
+/// one frame and returns at once. `refused` runs in the runtime when it does
+/// not admit the frame. Whether the runtime still runs is for the caller to
+/// observe.
+@internal
+pub fn offer(
+  runtime: Runtime(context),
+  exchange: ExchangeId,
+  context: context,
+  bytes: BitArray,
+  refused refused: fn(FrameError) -> Nil,
+) -> Nil {
+  let Runtime(subject) = runtime
+  let admitted = fn(outcome) {
+    case outcome {
+      Ok(Nil) -> Nil
+      Error(error) -> refused(error)
+    }
+  }
+  process.send(
+    subject,
+    ReceiveFrame(exchange, context, Encoded(bytes), None, admitted),
+  )
 }
 
 /// Reports that the peer closed one exchange; its invocation is cancelled
@@ -629,10 +664,10 @@ fn handle_message(
   message: Message(context),
 ) -> actor.Next(State(context), Message(context)) {
   case message {
-    ReceiveFrame(exchange, context, inbound, correlation, reply) -> {
+    ReceiveFrame(exchange, context, inbound, correlation, admitted) -> {
       let #(state, result) =
         receive_frame(state, exchange, context, inbound, correlation)
-      process.send(reply, result)
+      admitted(result)
       actor.continue(state)
     }
     WorkerProgress(id, progress, total, text, reply) -> {
