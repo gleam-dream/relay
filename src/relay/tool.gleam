@@ -88,7 +88,7 @@ import json/blueprint/value.{type Value}
 import relay/content.{type ContentBlock, type Icon, type Meta}
 import relay/internal/core
 import relay/internal/jsonrpc
-import relay/internal/parameter_header
+import relay/internal/parameter_header.{type InputSchema}
 import relay/internal/schema
 import relay/internal/wire
 import sinal/correlation.{type Correlation}
@@ -235,14 +235,14 @@ fn or_panic(
 
 fn info(
   name: String,
-  input_schema: Value,
+  input_schema: InputSchema,
   output_schema: Option(Value),
 ) -> core.ToolInfo {
   core.ToolInfo(
     name: name,
     title: None,
     description: None,
-    input_schema: input_schema,
+    input_schema:,
     output_schema: output_schema,
     hints: core.Hints(None, None, None, None),
     icons: [],
@@ -280,12 +280,18 @@ fn valid_name_grapheme(grapheme: String) -> Bool {
 fn admit_input(
   name: String,
   input: Codec(input),
-) -> Result(Value, DefineError) {
+) -> Result(InputSchema, DefineError) {
   case schema.validate_input_schema(codec.schema(input)) {
     Error(schema.MissingSchema) -> Error(MissingInputSchema(name))
     Error(schema.SchemaMustBeObject(kind)) ->
       Error(InputSchemaNotObject(name, kind))
-    Ok(admitted) -> Ok(schema.materialize_schema(admitted))
+    Ok(admitted) -> {
+      // No codec writes an annotation, so there is none to refuse.
+      let assert Ok(read) =
+        parameter_header.read(schema.materialize_schema(admitted))
+        as "a codec wrote an x-mcp-header annotation"
+      Ok(read)
+    }
   }
 }
 
@@ -398,21 +404,28 @@ pub fn with_required_client_capabilities(
 
 /// Publishes this JSON Schema document as the input schema instead of the
 /// one derived from the input codec; the codec still decodes every call.
-/// Panics when the schema is not a JSON object.
+///
+/// Panics when the schema is not a JSON object, and when MCP does not allow
+/// one of its `x-mcp-header` annotations, whatever transport serves the tool.
+/// `client.list_tools` names the rules. It checks nothing else in the schema.
 pub fn with_input_schema(
   definition: Definition(input, output),
   input_schema: Value,
 ) -> Definition(input, output) {
-  case input_schema {
-    value.Object(_) -> {
-      use info <- update_info(definition)
-      core.ToolInfo(..info, input_schema: input_schema)
-    }
-    _ ->
+  use info <- update_info(definition)
+  let admitted = case input_schema {
+    value.Object(_) ->
+      parameter_header.read(input_schema)
+      |> result.map_error(fn(detail) {
+        "MCP allows no x-mcp-header annotation " <> detail
+      })
+    _ -> Error("the input schema must be a JSON object")
+  }
+  case admitted {
+    Ok(input_schema) -> core.ToolInfo(..info, input_schema:)
+    Error(detail) ->
       panic as {
-        "relay/tool.with_input_schema: tool \""
-        <> definition.info.name
-        <> "\": the input schema must be a JSON object"
+        "relay/tool.with_input_schema: tool \"" <> info.name <> "\": " <> detail
       }
   }
 }
@@ -429,8 +442,7 @@ pub fn with_input_schema(
 /// Panics when MCP does not allow the header: there is no such property, it is
 /// not a string, integer or boolean, the name is not an HTTP header name, or
 /// another property uses that name. Panics too when the property takes its type
-/// from a `$ref`, which is not followed. An invalid annotation that the schema
-/// already holds is reported against this header.
+/// from a `$ref`, which is not followed.
 ///
 /// ```gleam
 /// tool.define("query", input, output)
@@ -529,7 +541,7 @@ fn declaration_of(info: core.ToolInfo) -> Declaration {
     name: info.name,
     title: info.title,
     description: info.description,
-    input_schema: info.input_schema,
+    input_schema: parameter_header.document(info.input_schema),
     output_schema: info.output_schema,
     annotations: ToolAnnotations(
       title: None,

@@ -13,10 +13,31 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Changed
 
+- **`tool.with_input_schema` now panics when the schema holds an `x-mcp-header`
+  annotation that MCP does not allow.** The error used to show only over HTTP:
+  the client hid the tool, or the call was refused. **A tool that you use only
+  over stdio or in process stops too, although it worked until now.** The next
+  entry lists what is invalid. Correct the annotation, or remove it if you do
+  not serve the tool over HTTP:
+
+  ```gleam
+  // Before: accepted, and refused only over HTTP. MCP allows no `number`.
+  #("ratio", value.Object([
+    #("type", value.String("number")),
+    #("x-mcp-header", value.String("Ratio")),
+  ]))
+
+  // After
+  #("ratio", value.Object([#("type", value.String("number"))]))
+  ```
+
+  This also holds for a schema that your program takes from another server and
+  publishes again. A call that HTTP cannot carry in its headers no longer emits
+  `telemetry.client_call_event`, like other calls with invalid arguments.
+
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
   annotations, so a tool may disappear after you upgrade.** Nothing reports
-  a hidden tool. `call` and `call_discovered` refuse it with
-  `InvalidArguments` before sending anything. MCP 2026-07-28 requires a client
+  a hidden tool. `call_discovered` refuses it with `InvalidArguments` before sending anything. MCP 2026-07-28 requires a client
   to leave these tools out. To find one, compare `list_tools` with
   `list_raw(client, "tools/list", "tools")`, then correct the annotation on
   the server. An annotation is invalid when:

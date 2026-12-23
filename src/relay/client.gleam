@@ -711,14 +711,10 @@ type Outgoing {
     id: String,
     method: String,
     name: Option(String),
-    mirrored: Mirrored,
+    /// The `Mcp-Param-*` headers of a call.
+    mirrored: List(#(String, String)),
   )
 }
-
-// The `Mcp-Param-*` headers of a call, or why its arguments cannot travel in
-// them. Only HTTP sends headers, so only HTTP refuses the call.
-type Mirrored =
-  Result(List(#(String, String)), String)
 
 type Budget {
   Budget(
@@ -1056,7 +1052,7 @@ fn http_peer(
       None -> base
     }
     let base =
-      list.fold(result.unwrap(out.mirrored, []), base, fn(req, header) {
+      list.fold(out.mirrored, base, fn(req, header) {
         request.set_header(req, header.0, header.1)
       })
     let base = case carried(budget) {
@@ -1081,11 +1077,6 @@ fn http_peer(
   }
   Ok(Peer(
     send: fn(out, budget) {
-      use _ <- result.try(
-        result.map_error(out.mirrored, fn(detail) {
-          Failed(InvalidArguments(detail), budget.correlation)
-        }),
-      )
       use #(headers, owner) <- result.try(acquire(budget))
       // An ordinary call lasts no longer than its request budget; the
       // listen timeout bounds only an established listen stream.
@@ -1782,7 +1773,7 @@ fn request(
   name: Option(String),
   params: List(#(String, json.Json)),
 ) -> Result(Response, Error) {
-  request_mirroring(client, method, name, params, Ok([]))
+  request_mirroring(client, method, name, params, [])
 }
 
 fn request_mirroring(
@@ -1790,7 +1781,7 @@ fn request_mirroring(
   method: String,
   name: Option(String),
   params: List(#(String, json.Json)),
-  mirrored: Mirrored,
+  mirrored: List(#(String, String)),
 ) -> Result(Response, Error) {
   let #(client, call) = call_correlation(client)
   use Nil <- result.try(check_idempotency_key(client, call))
@@ -2059,7 +2050,7 @@ pub opaque type Continuation(output) {
     client: Client,
     name: String,
     arguments: json.Json,
-    mirrored: Mirrored,
+    mirrored: List(#(String, String)),
     request_state: Option(String),
     keys: List(String),
     decode_output: fn(Option(Value), List(ContentBlock)) ->
@@ -2073,8 +2064,7 @@ pub opaque type Continuation(output) {
 /// Over HTTP, an argument whose property in the definition's input schema
 /// declares `x-mcp-header` also travels in its `Mcp-Param-*` header, as the
 /// server requires. An annotated integer outside -(2^53 - 1) to 2^53 - 1 is
-/// refused with `InvalidArguments`, because MCP allows no header for it, and
-/// so is a tool whose annotations are invalid (see `list_tools`). When
+/// refused with `InvalidArguments`, because MCP allows no header for it. When
 /// the definition's schema lacks annotations the server declares, the server
 /// refuses the call: take the schema from `list_tools` and use
 /// `call_discovered`, or add them with `tool.with_parameter_header`. The
@@ -2088,16 +2078,36 @@ pub fn call(
   case codec.encode(definition.input, input) {
     Error(error) ->
       Error(Failed(InvalidArguments(codec.describe_encode_error(error)), call))
-    Ok(arguments) ->
+    Ok(arguments) -> {
+      use mirrored <- result.try(
+        parameter_headers(client, call, fn() {
+          parameter_header.encode(definition.info.input_schema, arguments)
+        }),
+      )
       invoke(
         client,
         definition.info.name,
         wire.value_to_json(arguments),
-        parameter_header.encode(definition.info.input_schema, arguments),
+        mirrored,
         None,
         None,
         output_decoder(definition.output),
       )
+    }
+  }
+}
+
+// Only HTTP sends headers, so only HTTP refuses a call that has no form in them.
+fn parameter_headers(
+  client: Client,
+  call: Correlation,
+  headers: fn() -> Result(List(#(String, String)), String),
+) -> Result(List(#(String, String)), Error) {
+  case client.config.target {
+    HttpTarget(..) ->
+      headers()
+      |> result.map_error(fn(detail) { Failed(InvalidArguments(detail), call) })
+    StdioTarget(_) | InProcessTarget(_) -> Ok([])
   }
 }
 
@@ -2135,16 +2145,29 @@ pub fn call_discovered(
 ) -> Result(ToolResult(Option(Value)), Error) {
   let #(client, call) = call_correlation(client)
   case arguments {
-    value.Object(_) ->
+    value.Object(_) -> {
+      use mirrored <- result.try(
+        parameter_headers(client, call, fn() {
+          use schema <- result.try(
+            parameter_header.read(declaration.input_schema)
+            |> result.map_error(fn(detail) {
+              "the tool's input schema has an x-mcp-header annotation "
+              <> detail
+            }),
+          )
+          parameter_header.encode(schema, arguments)
+        }),
+      )
       invoke(
         client,
         declaration.name,
         wire.value_to_json(arguments),
-        parameter_header.encode(declaration.input_schema, arguments),
+        mirrored,
         None,
         None,
         fn(structured, _) { Ok(structured) },
       )
+    }
     _ ->
       Error(Failed(
         InvalidArguments("tool arguments must be a JSON object"),
@@ -2196,7 +2219,7 @@ fn invoke(
   client: Client,
   name: String,
   arguments: json.Json,
-  mirrored: Mirrored,
+  mirrored: List(#(String, String)),
   request_state: Option(String),
   responses: Option(Dict(String, json.Json)),
   decode_output: fn(Option(Value), List(ContentBlock)) -> Result(output, String),
@@ -2465,9 +2488,10 @@ fn tool_declaration_decoder() -> Decoder(tool.Declaration) {
 /// Every tool the server lists, across all pages.
 ///
 /// Over HTTP, a tool with an invalid `x-mcp-header` annotation in its input
-/// schema is left out without a warning, as MCP requires, and `call` and
-/// `call_discovered` refuse it with `InvalidArguments`. `list_raw` still
-/// shows it. An annotation is invalid when:
+/// schema is left out without a warning, as MCP requires, and
+/// `call_discovered` refuses it with `InvalidArguments`. `list_raw` still
+/// shows it. Relay's own servers cannot publish such a tool: `relay/tool`
+/// refuses the definition. An annotation is invalid when:
 ///
 /// - its value is not a string, is empty, or is not an HTTP header name;
 /// - two properties use the same name, ignoring case;
@@ -2488,7 +2512,7 @@ pub fn list_tools(client: Client) -> Result(List(tool.Declaration), Error) {
   case client.config.target {
     HttpTarget(..) ->
       list.filter(tools, fn(found) {
-        result.is_ok(parameter_header.check(found.input_schema))
+        result.is_ok(parameter_header.read(found.input_schema))
       })
     StdioTarget(_) | InProcessTarget(_) -> tools
   }
@@ -2856,7 +2880,7 @@ pub fn listen(
     ])
   let budget = budget(client, call)
   use #(first, stream) <- result.try(client.peer.listen(
-    Outgoing(body, id, "subscriptions/listen", None, Ok([])),
+    Outgoing(body, id, "subscriptions/listen", None, []),
     budget,
   ))
   let opened = {

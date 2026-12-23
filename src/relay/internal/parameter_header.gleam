@@ -10,49 +10,80 @@ import json/blueprint/number
 import json/blueprint/value.{type Value}
 import relay/internal/header_value
 
-/// One annotated property: its lowercase header name, its schema, and its
-/// argument when the call has one.
-pub type Parameter {
-  Parameter(header: String, schema: Value, argument: Option(Value))
+/// An input schema whose every `x-mcp-header` annotation MCP allows, with what
+/// the annotations say. `read` is the only way to one.
+pub opaque type InputSchema {
+  InputSchema(document: Value, parameters: List(Parameter))
+}
+
+// One annotated property: its lowercase header name, and the names that lead
+// to it from the root.
+type Parameter {
+  Parameter(header: String, path: List(String))
 }
 
 const prefix = "mcp-param-"
 
-/// Every property that declares `x-mcp-header`, at any depth of `properties`.
-pub fn annotated(schema: Value, argument: Option(Value)) -> List(Parameter) {
-  case member(Some(schema), "properties") {
-    Some(value.Object(properties)) ->
-      list.flat_map(properties, fn(property) {
-        let #(name, schema) = property
-        let argument = member(argument, name)
-        let nested = annotated(schema, argument)
-        case member(Some(schema), "x-mcp-header") {
-          Some(value.String(suffix)) -> [
-            Parameter(prefix <> string.lowercase(suffix), schema, argument),
-            ..nested
-          ]
-          _ -> nested
-        }
-      })
-    _ -> []
+/// Fails when MCP does not allow an annotation, and says what is wrong with it.
+/// An HTTP client must not use such a tool.
+pub fn read(document: Value) -> Result(InputSchema, String) {
+  use Nil <- result.try(check_names(document, Root))
+  let found = annotated(document, [])
+  use Nil <- result.try(
+    list.try_each(found, fn(entry) {
+      case is_primitive(entry.1) {
+        True -> Ok(Nil)
+        False -> Error("on a property that is not a string, integer or boolean")
+      }
+    }),
+  )
+  let parameters = list.map(found, fn(entry) { entry.0 })
+  let headers = list.map(parameters, fn(parameter) { parameter.header })
+  case list.length(list.unique(headers)) == list.length(headers) {
+    True -> Ok(InputSchema(document:, parameters:))
+    False -> Error("with a header name that another property uses")
   }
 }
 
-/// Whether the annotation names a header at all.
-pub fn is_named(parameter: Parameter) -> Bool {
-  parameter.header != prefix
+/// The JSON Schema document, as it was given.
+pub fn document(schema: InputSchema) -> Value {
+  schema.document
+}
+
+// Every property that declares `x-mcp-header`, at any depth of `properties`,
+// with its schema. `above` leads to this schema, last name first.
+fn annotated(schema: Value, above: List(String)) -> List(#(Parameter, Value)) {
+  use #(name, property) <- list.flat_map(
+    case member(Some(schema), "properties") {
+      Some(value.Object(properties)) -> properties
+      _ -> []
+    },
+  )
+  let path = [name, ..above]
+  let nested = annotated(property, path)
+  case member(Some(property), "x-mcp-header") {
+    Some(value.String(suffix)) -> {
+      let header = prefix <> string.lowercase(suffix)
+      [#(Parameter(header:, path: list.reverse(path)), property), ..nested]
+    }
+    _ -> nested
+  }
+}
+
+fn argument(arguments: Value, parameter: Parameter) -> Option(Value) {
+  list.fold(parameter.path, Some(arguments), member)
 }
 
 /// This input schema with `x-mcp-header` set on the property that `path` names
 /// from the root. Fails when there is no such property, when its type is behind
-/// a `$ref`, and as `check` does.
+/// a `$ref`, and as `read` does.
 pub fn annotate(
-  schema: Value,
+  schema: InputSchema,
   path: List(String),
   header: String,
-) -> Result(Value, String) {
+) -> Result(InputSchema, String) {
   use annotated <- result.try(
-    at_property(schema, path, fn(property) {
+    at_property(schema.document, path, fn(property) {
       case is_reference(value.Object(property)) {
         True -> Error("on a property whose type is behind a $ref")
         False ->
@@ -60,7 +91,7 @@ pub fn annotate(
       }
     }),
   )
-  check(annotated) |> result.replace(annotated)
+  read(annotated)
 }
 
 // Whether a schema, or one of its alternatives, takes its type from elsewhere.
@@ -99,26 +130,6 @@ fn at_property(
       |> value.Object
     }
     _, _ -> Error(missing)
-  }
-}
-
-/// Whether MCP allows every `x-mcp-header` annotation in this input schema.
-/// The error says what is wrong. An HTTP client must not use such a tool.
-pub fn check(schema: Value) -> Result(Nil, String) {
-  use Nil <- result.try(check_names(schema, Root))
-  let parameters = annotated(schema, None)
-  use Nil <- result.try(
-    list.try_each(parameters, fn(parameter) {
-      case is_primitive(parameter.schema) {
-        True -> Ok(Nil)
-        False -> Error("on a property that is not a string, integer or boolean")
-      }
-    }),
-  )
-  let headers = list.map(parameters, fn(parameter) { parameter.header })
-  case list.length(list.unique(headers)) == list.length(headers) {
-    True -> Ok(Nil)
-    False -> Error("with a header name that another property uses")
   }
 }
 
@@ -216,22 +227,15 @@ fn stated_types(schema: Value) -> List(Option(String)) {
 }
 
 /// The headers a client sends with these arguments. An absent or null
-/// argument has none. Fails when `check` does, and for an argument that has
-/// no header form: one that is not a string, integer or boolean, or an
-/// integer outside the range MCP allows.
+/// argument has none. Fails for an argument that has no header form: one that
+/// is not a string, integer or boolean, or an integer outside the range MCP
+/// allows.
 pub fn encode(
-  schema: Value,
+  schema: InputSchema,
   arguments: Value,
 ) -> Result(List(#(String, String)), String) {
-  use Nil <- result.try(
-    check(schema)
-    |> result.map_error(fn(detail) {
-      "the tool's input schema has an x-mcp-header annotation " <> detail
-    }),
-  )
-  annotated(schema, Some(arguments))
-  |> list.try_map(fn(parameter) {
-    use text <- result.map(case parameter.argument {
+  list.try_map(schema.parameters, fn(parameter) {
+    use text <- result.map(case argument(arguments, parameter) {
       None | Some(value.Null) -> Ok(None)
       Some(value.String(text)) -> Ok(Some(header_value.encode(text)))
       Some(value.Bool(True)) -> Ok(Some("true"))
@@ -244,6 +248,38 @@ pub fn encode(
     option.map(text, fn(text) { #(parameter.header, text) })
   })
   |> result.map(option.values)
+}
+
+/// Whether every annotated argument arrived in its header with the value it
+/// has in the arguments. An absent or null one takes no header. `sent` looks up
+/// a header by its lowercase name.
+pub fn matches(
+  schema: InputSchema,
+  arguments: Value,
+  sent: fn(String) -> Result(String, Nil),
+) -> Bool {
+  use parameter <- list.all(schema.parameters)
+  case argument(arguments, parameter), sent(parameter.header) {
+    None, Error(Nil) | Some(value.Null), Error(Nil) -> True
+    Some(argument), Ok(raw) ->
+      header_value.decode(string.trim(raw))
+      |> result.map(carries(_, argument))
+      |> result.unwrap(False)
+    _, _ -> False
+  }
+}
+
+// Whether a decoded header value stands for this argument. Numbers are
+// compared by value, so `42.0` carries `42`.
+fn carries(header: String, argument: Value) -> Bool {
+  case argument {
+    value.String(text) -> header == text
+    value.Bool(True) -> header == "true"
+    value.Bool(False) -> header == "false"
+    value.Number(expected) ->
+      number.parse(header, number.default_limits()) == Ok(expected)
+    value.Null | value.Array(_) | value.Object(_) -> False
+  }
 }
 
 fn no_header_form(header: String) -> String {
