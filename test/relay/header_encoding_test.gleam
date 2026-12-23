@@ -839,8 +839,9 @@ pub fn an_annotated_definition_works_over_http_test() {
     },
   )
   // A client whose definition lacks the annotations sends no headers.
-  let assert Error(_) =
+  let assert Error(refused) =
     client.call(peer, order(), Order("eu", None, None, "acme"))
+  let assert client.RpcError(-32_020, _, _) = client.reason(refused)
   client.close(peer)
   http.stop(listener)
 }
