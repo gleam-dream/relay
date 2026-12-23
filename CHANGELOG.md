@@ -5,6 +5,12 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ## Unreleased
 
+### Added
+
+- `tool.with_parameter_header(at: ["region"], header: "Region")` mirrors one
+  argument in an `Mcp-Param-*` header. Before, this took a whole input schema
+  written by hand.
+
 ### Changed
 
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
@@ -32,9 +38,36 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   process.
 - `next_notification` on a stream of an exited stdio child fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
-  the application closed reports the same; it used to say `NotSent`. Known limit:
-  a stdio read that waits while the stream or the client is closed still says
-  `Cancelled(MaybeSent)`.
+  the application closed reports the same; it used to say `NotSent`.
+- **A stdio call that times out no longer closes the child.** Only that call
+  ends, and the server is told. A child that hangs stays running, and
+  each call waits out its own timeout. `client.close` closes the child's pipes
+  but does not kill it. The same holds for a listen that times out before its
+  acknowledgement.
+- Each stdio or in-process listen stream keeps up to 256 unread notifications.
+  One more ends that stream alone, with `MalformedResponse` after its reader
+  took the 256. Before, all streams of a child shared one buffer: overflowing it
+  closed the child during a call, and lost notifications without an error
+  otherwise.
+- A stdio response that names no open request is dropped. It used to fail the
+  call in flight and close the child.
+- After a stdio child exits, a stream first returns its unread notifications and
+  then reports its end.
+- Output of a stdio child that is not MCP closes the connection at once, also
+  while no call is running. A call in progress fails with `MalformedResponse`, as
+  before. Later calls fail with `ConnectionClosed(NotSent)`, and the new event
+  `telemetry.client_output_rejected_event` names the reason.
+- Listens that wait behind a stdio call count against `with_max_pending_calls`.
+  One more fails with `TooManyPendingCalls`; before, only calls counted.
+- A stdio or in-process stream ends at its view's deadline even when nobody reads
+  it. A second read after that deadline fails with `ConnectionClosed(Completed)`;
+  it used to say `TimedOut(MaybeSent)`.
+- A stream that has ended keeps up to 256 unread notifications until it is read
+  to its end or closed, or its caller exits. Stdio does not limit how many such
+  streams a client keeps.
+- A stdio call or listen that still waits for its turn at `client.close` fails
+  with `Cancelled(NotSent)`. It used to say `MaybeSent`.
+- A stdio listen that waits for its acknowledgement no longer holds up calls.
 
 ### Fixed
 
@@ -66,25 +99,39 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A stdio or in-process call after `close` fails at once with
   `ConnectionClosed(NotSent)`. It used to wait for its timeout on stdio and to
   crash the caller in process.
+- Over HTTP, a request above 1 MiB fails with `InvalidArguments` and `NotSent`.
+  It used to fail with `ResponseTooLarge`, although nothing was sent. HTTP Gun
+  sets this limit; raise it with a client of your own and
+  `client.with_http_client`. Headers above its limits fail with
+  `InvalidConfig(Headers)`.
 - An in-process call is limited only by the client's timeout and deadline. It
   used to fail after 30 seconds with an internal error, whatever the timeout.
-- **A stdio call that times out no longer closes the child.** Only that call
-  ends, and the server is told, as with a cancelled call. The same holds for a
-  listen that times out before its acknowledgement. A child that hangs
-  stays running, and each call waits out its own timeout. `client.close` closes
-  the child's pipes but does not kill it.
 - A call or listen whose view was already cancelled, or whose deadline had
   passed, starts nothing on any transport and reports `NotSent`. In process it
   used to start the handler.
 - An in-process call beyond 100 open calls and streams fails with
   `TooManyPendingCalls(100)`. It used to say `ConnectionClosed(NotSent)`.
 - Reading a stdio or in-process listen stream ends it when its view is cancelled
-  or its deadline has passed. A listen that is cancelled while it waits for its turn on
-  stdio is never sent.
+  or its deadline has passed.
 - Notifications that arrive late for a closed stdio stream are dropped. They
-  could overflow the buffers and end the connection. Known limit: closing 256
-  or more old streams a second time can make the client forget a cancelled
-  call. If the child still answers that call, the connection ends.
+  could overflow the buffers and end the connection.
+- A stdio listen that the server refuses reports the server's error. It used to
+  wait for its timeout and then close the child.
+- A `next_notification` that ran out during a stdio call no longer takes a later
+  notification with it, and it returns on time.
+- A stdio child that stops reading no longer holds up what it sends itself. The
+  request behind a full pipe is not sent, and reports `NotSent` when its time runs
+  out. Before, each such request was queued in memory, and `client.close` left a
+  process behind until the child read again.
+- A stdio child that exits without reading a large request fails that call at
+  once. The call used to wait for its timeout.
+- Closing many stdio streams at once no longer makes the next call fail with
+  `TooManyPendingCalls`.
+- In-process calls no longer leave a message in the mailbox of their caller.
+- An in-process call or listen keeps its deadline while a
+  `server.with_tool_access` callback is slow. It used to wait for the callback.
+- Reading an in-process stream after `close_subscription` fails with
+  `ConnectionClosed(Completed)` instead of returning `Ok(None)`.
 - A server at its exchange limit still accepts `notifications/cancelled`.
 - The HTTP server reads the whole `Host` header with the parser it uses for
   `Origin`. It refuses text after a bracketed address, such as

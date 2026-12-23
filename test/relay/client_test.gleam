@@ -8,8 +8,11 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import gleam/time/duration
+import http_gun
 import http_gun/cancellation
+import http_gun/config as gun_config
 import http_gun/deadline
+import http_gun/destination
 import json/blueprint/codec.{type Codec}
 import json/blueprint/number
 import json/blueprint/value
@@ -234,6 +237,9 @@ fn connect_url(url: String) -> client.Client {
   let assert Ok(peer) = client.connect(config)
   peer
 }
+
+@external(erlang, "relay_ffi", "mailbox_size")
+fn mailbox_size(pid: process.Pid) -> Int
 
 fn runner_config() -> client.Config {
   client.stdio("./test/fixtures/stdio/relay-stdio", [])
@@ -639,6 +645,28 @@ pub fn in_process_work_that_already_ended_starts_no_handler_test() {
   client.close(peer)
 }
 
+// Nothing listens on this port, so a request that was tried would fail to
+// connect instead.
+pub fn http_work_that_already_ended_is_not_sent_test() {
+  let assert Ok(config) = client.http("http://127.0.0.1:1/mcp")
+  let assert Ok(peer) = client.connect(config)
+  let wanted = [subscriptions.ToolsListChanged]
+  let expired =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, echo_definition(), "expired") |> reason_support.of
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.listen(expired, wanted) |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, echo_definition(), "cancelled") |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, wanted) |> reason_support.of
+  client.close(peer)
+}
+
 pub fn in_process_overload_is_too_many_pending_calls_test() {
   let peer = testing.connect(server.new([]), Nil)
   let listen = fn() { client.listen(peer, [subscriptions.ToolsListChanged]) }
@@ -647,6 +675,42 @@ pub fn in_process_overload_is_too_many_pending_calls_test() {
   let assert Error(error) = listen()
   let assert client.TooManyPendingCalls(100) = client.reason(error)
   assert client.kind(error) == client.Overloaded
+  client.close(peer)
+}
+
+// The access policy runs in the server. While it is busy the client still ends
+// a read, a call and a listen on time.
+pub fn in_process_slow_access_policy_holds_nobody_else_test() {
+  let entered = process.new_subject()
+  let slow =
+    server.new([echo_definition() |> tool.handle(Ok)])
+    |> server.with_tool_access(
+      visible: fn(_, _) {
+        process.send(entered, Nil)
+        process.sleep(1500)
+        True
+      },
+      callable: fn(_, _) { True },
+    )
+  let peer = testing.connect(slow, Nil)
+  let assert Ok(stream) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let slow_call = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      client.call(peer, echo_definition(), "Ada")
+      |> result.is_ok
+      |> process.send(slow_call, _)
+    })
+  let assert Ok(Nil) = process.receive(entered, 1000)
+  let started = monotonic_ms()
+  let assert Ok(None) =
+    client.next_notification(stream, duration.milliseconds(100))
+  let short =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(short, echo_definition(), "late") |> reason_support.of
+  assert monotonic_ms() - started < 1000
+  let assert Ok(True) = process.receive(slow_call, 5000)
   client.close(peer)
 }
 
@@ -718,6 +782,35 @@ pub fn in_process_listen_ends_when_its_view_is_cancelled_test() {
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500
+  client.close(peer)
+}
+
+pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
+  let observed = process.new_subject()
+  let peer = testing.connect(local_server(observed), Nil)
+  let before = mailbox_size(process.self())
+  list.repeat(Nil, 100)
+  |> list.each(fn(_) {
+    let assert Ok(_) = client.call(peer, echo_definition(), "Ada")
+  })
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(100)))
+    |> client.call(slow_definition(), "late")
+    |> reason_support.of
+  let assert Ok("cancelled") = process.receive(observed, 1000)
+  process.sleep(100)
+  assert mailbox_size(process.self()) == before
+  client.close(peer)
+}
+
+pub fn in_process_closed_stream_reports_its_end_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close_subscription(subscription)
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(subscription, duration.milliseconds(200))
+    |> reason_support.of
   client.close(peer)
 }
 
@@ -1243,6 +1336,60 @@ pub fn configured_large_structured_response_uses_client_parser_bound_test() {
   let assert 10_486_000 = string.byte_size(actual)
   client.close(peer)
   http.stop(handler)
+}
+
+/// Nothing is sent, so the failure must not blame the response.
+pub fn request_over_the_http_limits_is_not_sent_test() {
+  let definition = tool.define("size", named_input(), codec.int())
+  let assert Ok(listener) =
+    server.new([
+      tool.handle(definition, fn(name) { Ok(string.byte_size(name)) }),
+    ])
+    |> http.new
+    |> http.with_max_body_bytes(4_000_000)
+    |> http.start
+  let assert Ok(config) = client.http(url_of(listener))
+  let large = string.repeat("x", 1_048_576)
+
+  let assert Ok(peer) = client.connect(config)
+  let assert Error(refused) = client.call(peer, definition, large)
+  let assert client.InvalidArguments(detail) = client.reason(refused)
+  assert string.contains(detail, "1048576") as detail
+  assert client.evidence(refused) == client.NotSent
+  client.close(peer)
+
+  // The caller's own HTTP Gun client raises the limit.
+  let assert Ok(gun) =
+    gun_config.default()
+    |> gun_config.with_destination(
+      destination.default() |> destination.allow_loopback,
+    )
+    |> gun_config.with_max_request_body_bytes(4_000_000)
+    |> http_gun.start
+  let assert Ok(peer) = config |> client.with_http_client(gun) |> client.connect
+  let assert Ok(client.Succeeded(1_048_576, _)) =
+    client.call(peer, definition, large)
+  client.close(peer)
+  http_gun.stop(gun)
+  http.stop(listener)
+}
+
+pub fn headers_over_the_http_limits_are_not_sent_test() {
+  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let refusal = fn(headers) {
+    let assert Ok(peer) =
+      config |> client.with_headers(fn() { headers }) |> client.connect
+    let refused = client.discover(peer) |> reason_support.of
+    client.close(peer)
+    refused
+  }
+  let assert Error(client.InvalidConfig(client.Headers)) =
+    refusal([#("x-large", string.repeat("x", 20_000))])
+  let assert Error(client.InvalidConfig(client.Headers)) =
+    refusal(
+      list.repeat("x", 200)
+      |> list.index_map(fn(value, at) { #("x-" <> int.to_string(at), value) }),
+    )
 }
 
 // --- input rounds ------------------------------------------------------------
@@ -2003,18 +2150,6 @@ pub fn stdio_client_redacts_its_command_test() {
   client.close(peer)
 }
 
-pub fn stdio_client_rejects_unrelated_responses_test() {
-  let assert Ok(peer) =
-    client.stdio("/bin/sh", [
-      "-c",
-      "IFS= read -r request; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"file:///ignored\"}}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":\"wrong-id\",\"result\":{}}'",
-    ])
-    |> client.connect
-  let assert Error(client.MalformedResponse(_)) =
-    client.discover(peer) |> reason_support.of
-  client.close(peer)
-}
-
 pub fn stdio_client_subscriptions_retain_ack_and_notifications_test() {
   let assert Ok(peer) =
     client.stdio("./test/fixtures/stdio/subscription-peer", [])
@@ -2113,17 +2248,6 @@ pub fn stdio_subscription_is_ordered_cancellable_and_timeout_safe_test() {
   let assert Error(_) =
     client.next_notification(second, duration.milliseconds(100))
   client.close_subscription(first)
-  client.close(peer)
-}
-
-pub fn stdio_frame_overflow_closes_the_owned_child_test() {
-  let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/overflow-peer", [])
-    |> client.connect
-  let assert Error(client.MalformedResponse(_)) =
-    client.discover(peer) |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
-    client.discover(peer) |> reason_support.of
   client.close(peer)
 }
 
