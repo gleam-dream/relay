@@ -4,19 +4,26 @@
 import gleam/bit_array
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/http as gleam_http
+import gleam/http/request
+import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None}
 import gleam/string
+import http_gun
+import http_gun/config as gun_config
+import http_gun/destination
+import http_gun/testing as testing_http
 import json/blueprint/codec.{type Codec}
+import mist
 import relay/client
 import relay/http
 import relay/internal/stdio_frames
 import relay/reducer
 import relay/runtime
 import relay/server
-import relay/test_codec
 import relay/testing
 import relay/tool
 
@@ -586,53 +593,118 @@ pub fn mist_handler_closure_is_small_test() {
 @external(erlang, "relay_copy_ffi", "reductions")
 fn reductions(run: fn() -> a) -> Int
 
-/// Four times the bytes cost about four times the work. Copying or scanning
-/// the bytes so far once for each chunk costs up to sixteen times.
+/// Four times the bytes cost about four times the work. Copying or searching
+/// the bytes so far once for each chunk costs up to sixteen times. The chunks
+/// are small, so that such a copy outweighs the work that one chunk costs.
 fn assert_linear(work: fn(Int) -> Int) -> Nil {
-  let small = work(1_310_720)
-  let large = work(5_242_880)
+  let small = work(524_288)
+  let large = work(2_097_152)
   assert large * 2 < small * 11
     as { int.to_string(small) <> " then " <> int.to_string(large) }
   Nil
 }
 
+fn small_chunks(bytes: Int) -> List(BitArray) {
+  list.repeat(bit_array.from_string(string.repeat("x", 128)), bytes / 128)
+}
+
 pub fn large_stdio_frame_costs_linear_work_test() {
-  let chunk = bit_array.from_string(string.repeat("x", 1024))
   use bytes <- assert_linear
+  let chunks = small_chunks(bytes)
   use <- reductions
-  list.repeat(chunk, bytes / 1024)
-  |> list.fold(stdio_frames.new_framer(bytes), fn(framer, chunk) {
+  list.fold(chunks, stdio_frames.new_framer(bytes), fn(framer, chunk) {
     stdio_frames.feed_framer(framer, chunk).0
   })
 }
 
+/// The answer always arrives as an event stream, in these chunks. A script
+/// cannot know the id of the request, so the call fails once all is read.
 pub fn large_http_answer_costs_linear_work_test() {
   use bytes <- assert_linear
-  let answer = string.repeat("x", bytes)
-  let definition =
-    tool.define(
-      "large",
-      test_codec.property("name", codec.string()),
-      codec.string(),
-    )
-  let served = tool.handle(definition, fn(_) { Ok(answer) })
-  let assert Ok(listener) =
-    http.new(server.new([served]))
-    |> http.with_max_response_bytes(30_000_000)
-    |> http.start
-  let assert Ok(config) =
-    client.http(
-      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
-    )
+  let event =
+    [
+      [<<"data: {\"jsonrpc\":\"2.0\",\"id\":\"other\",\"result\":\"">>],
+      small_chunks(bytes),
+      [<<"\"}\n\n">>],
+    ]
+    |> list.flatten
+  let answer =
+    response.new(200)
+    |> response.set_header("content-type", "text/event-stream")
+    |> response.set_body(event)
+  let script =
+    [
+      testing_http.exchange(
+        request.new() |> request.set_body(<<>>),
+        testing_http.Respond(answer, testing_http.Finished([])),
+      ),
+    ]
+    |> testing_http.script
+    |> testing_http.matching(fn(_, _) { True })
+  let assert Ok(gun) = testing_http.playback(script, gun_config.default())
+  let assert Ok(config) = client.http("http://127.0.0.1/")
   let assert Ok(peer) =
-    config |> client.with_max_response_bytes(30_000_000) |> client.connect
+    config
+    |> client.with_http_client(gun)
+    |> client.with_max_response_bytes(30_000_000)
+    |> client.connect
   let work =
     reductions(fn() {
-      let assert Ok(client.Succeeded(found, _)) =
-        client.call(peer, definition, "a")
-      assert string.byte_size(found) == bytes
+      let assert Error(failure) = client.discover(peer)
+      let assert client.MalformedResponse(_) = client.reason(failure)
+        as string.inspect(failure)
     })
   client.close(peer)
-  http.stop(listener)
+  http_gun.stop(gun)
   work
+}
+
+/// Counted in the process of the connection, which reads the body.
+pub fn large_request_body_costs_linear_work_test() {
+  let assert Ok(handler) =
+    http.new(server.new([]))
+    |> http.with_max_body_bytes(30_000_000)
+    |> http.handler
+  let handle = http.mist_handler(handler)
+  let measured = process.new_subject()
+  let ports = process.new_subject()
+  let assert Ok(_) =
+    mist.new(fn(incoming) {
+      let answers = process.new_subject()
+      process.send(
+        measured,
+        reductions(fn() { process.send(answers, handle(incoming)) }),
+      )
+      let assert Ok(answer) = process.receive(answers, 0)
+      answer
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.after_start(fn(port, _, _) { process.send(ports, port) })
+    |> mist.start
+  let assert Ok(port) = process.receive(ports, 2000)
+  let assert Ok(gun) =
+    gun_config.default()
+    |> gun_config.with_destination(
+      destination.default() |> destination.allow_loopback,
+    )
+    |> gun_config.with_max_request_body_bytes(30_000_000)
+    |> http_gun.start
+  assert_linear(fn(bytes) {
+    let assert Ok(target) =
+      request.to("http://127.0.0.1:" <> int.to_string(port) <> "/")
+    let assert Ok(answer) =
+      target
+      |> request.set_method(gleam_http.Post)
+      |> request.set_header("content-type", "application/json")
+      |> request.set_header("accept", "application/json, text/event-stream")
+      |> request.set_body(bit_array.concat(small_chunks(bytes)))
+      |> http_gun.send(gun, _)
+    // The body is no JSON, so nothing but reading it costs much.
+    assert answer.response.status == 400
+    let assert Ok(work) = process.receive(measured, 2000)
+    work
+  })
+  http_gun.stop(gun)
+  http.stop(handler)
 }
