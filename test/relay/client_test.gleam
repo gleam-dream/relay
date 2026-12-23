@@ -655,6 +655,42 @@ pub fn in_process_overload_is_too_many_pending_calls_test() {
   client.close(peer)
 }
 
+// The access policy runs in the server. While it is busy the client still ends
+// a read, a call and a listen on time.
+pub fn in_process_slow_access_policy_holds_nobody_else_test() {
+  let entered = process.new_subject()
+  let slow =
+    server.new([echo_definition() |> tool.handle(Ok)])
+    |> server.with_tool_access(
+      visible: fn(_, _) {
+        process.send(entered, Nil)
+        process.sleep(1500)
+        True
+      },
+      callable: fn(_, _) { True },
+    )
+  let peer = testing.connect(slow, Nil)
+  let assert Ok(stream) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let slow_call = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      client.call(peer, echo_definition(), "Ada")
+      |> result.is_ok
+      |> process.send(slow_call, _)
+    })
+  let assert Ok(Nil) = process.receive(entered, 1000)
+  let started = monotonic_ms()
+  let assert Ok(None) =
+    client.next_notification(stream, duration.milliseconds(100))
+  let short =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(short, echo_definition(), "late") |> reason_support.of
+  assert monotonic_ms() - started < 1000
+  let assert Ok(True) = process.receive(slow_call, 5000)
+  client.close(peer)
+}
+
 pub fn in_process_timeout_ends_a_call_whose_view_allows_more_test() {
   let observed = process.new_subject()
   let assert Ok(peer) =

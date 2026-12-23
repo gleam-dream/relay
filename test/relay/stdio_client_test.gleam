@@ -14,12 +14,16 @@ import http_gun/deadline
 import json/blueprint/codec.{type Codec}
 import relay/client
 import relay/content
+import relay/internal/transport/stdio_client
 import relay/reason_support
 import relay/subscriptions
 import relay/tool
 
 @external(erlang, "relay_ffi", "monotonic_time_ms")
 fn monotonic_ms() -> Int
+
+@external(erlang, "relay_ffi", "mailbox_size")
+fn mailbox_size(pid: process.Pid) -> Int
 
 // The live heap of the child owner, the one process a connection links.
 @external(erlang, "relay_copy_ffi", "linked_heap_bytes")
@@ -633,16 +637,93 @@ pub fn refused_listen_reports_the_servers_error_test() {
   client.close(peer)
 }
 
-pub fn invalid_output_before_the_first_call_is_reported_test() {
+pub fn invalid_output_before_the_first_call_sends_nothing_test() {
   let assert Ok(peer) =
     client.stdio("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
     |> client.connect
   process.sleep(300)
-  let assert Error(client.MalformedResponse(_)) =
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
   let assert Error(client.ConnectionClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
   client.close(peer)
+}
+
+pub fn stream_closed_during_a_read_reports_its_end_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      client.close_subscription(stream)
+    })
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(stream, duration.seconds(3)) |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn unread_stream_ends_at_its_deadline_test() {
+  let peer = connect()
+  let assert Ok(stream) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+  process.sleep(500)
+  // The child is told although nobody reads.
+  assert answer(peer, "cancels") == "1"
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.next_notification(stream, duration.milliseconds(100))
+    |> reason_support.of
+  client.close(peer)
+}
+
+pub fn waiting_listens_are_bounded_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.with_max_pending_calls(1)
+    |> client.connect
+  let held = hold_the_child(peer)
+  let results = process.new_subject()
+  list.repeat(Nil, 4)
+  |> list.each(fn(_) {
+    process.spawn(fn() {
+      client.listen(peer, [subscriptions.ToolsListChanged])
+      |> result.map(fn(_) { Nil })
+      |> result.map_error(client.reason)
+      |> process.send(results, _)
+    })
+  })
+  let ended =
+    list.repeat(Nil, 4)
+    |> list.map(fn(_) {
+      let assert Ok(ended) = process.receive(results, 4000)
+      ended
+    })
+  assert list.count(ended, fn(outcome) { outcome == Ok(Nil) }) == 1
+  assert list.count(ended, fn(outcome) {
+      outcome == Error(client.TooManyPendingCalls(1))
+    })
+    == 3
+  let assert Ok(True) = process.receive(held, 4000)
+  client.close(peer)
+}
+
+pub fn connecting_ends_at_its_timeout_test() {
+  let before = mailbox_size(process.self())
+  let started = monotonic_ms()
+  let assert Error(Nil) =
+    stdio_client.connect(
+      fn() {
+        process.sleep(1500)
+        stdio_client.Command("/bin/cat", [], [])
+      },
+      timeout_ms: 100,
+      max_frame_bytes: 1000,
+      max_pending: 1,
+    )
+  assert monotonic_ms() - started < 1000
+  process.sleep(1600)
+  assert mailbox_size(process.self()) == before
 }
 
 // One call in flight, one waiting, and the others refused, also when they all
