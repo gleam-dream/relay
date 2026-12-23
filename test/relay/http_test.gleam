@@ -1656,6 +1656,8 @@ pub fn listen_streams_end_at_the_listen_timeout_test() {
     config
     |> client.with_listen_timeout(duration.milliseconds(300))
     |> client.connect
+  // The first request loads code, which must not cost the stream its time.
+  let assert Ok(_) = client.discover(peer)
   let assert Ok(subscription) =
     client.listen(peer, [subscriptions.ToolsListChanged])
 
@@ -1676,6 +1678,8 @@ pub fn listen_streams_end_by_their_views_limits_as_completed_test() {
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
   let assert Ok(peer) = client.connect(config)
+  // The first request loads code, which must not cost the stream its time.
+  let assert Ok(_) = client.discover(peer)
   let assert Ok(short) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])
@@ -1692,6 +1696,22 @@ pub fn listen_streams_end_by_their_views_limits_as_completed_test() {
     wait_for_notification(cancelled, monotonic_ms() + 2000)
     |> reason_support.of
   client.close(peer)
+  http.stop(listener)
+}
+
+pub fn listen_streams_of_a_closed_client_end_as_completed_test() {
+  let listener = http.new(echo_server()) |> started
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) = client.connect(config)
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close(peer)
+  let assert Error(client.Cancelled(client.Completed)) =
+    wait_for_notification(subscription, monotonic_ms() + 2000)
+    |> reason_support.of
   http.stop(listener)
 }
 
@@ -1716,6 +1736,8 @@ pub fn a_silent_listen_stream_stays_retryable_test() {
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
   let assert Ok(peer) = config |> client.with_http_client(gun) |> client.connect
+  // The first request loads code, which must not count as silence.
+  let assert Ok(_) = client.discover(peer)
   let assert Ok(subscription) =
     client.listen(peer, [subscriptions.ToolsListChanged])
   let assert Error(lost) =

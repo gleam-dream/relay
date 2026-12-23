@@ -337,7 +337,7 @@ pub fn with_timeout(config: Config, timeout: Duration) -> Config {
 }
 
 /// How long an established HTTP `listen` stream stays open. The stream
-/// ends with `TimedOut` when the time is up, or earlier at a view's
+/// ends with `TimedOut(Completed)` when the time is up, or earlier at a view's
 /// `with_deadline`; reopen it with `listen`. Every HTTP request needs a
 /// finite bound, so a stream cannot stay open forever.
 pub fn with_listen_timeout(config: Config, timeout: Duration) -> Config {
@@ -458,7 +458,8 @@ pub type Evidence {
   NotSent
   /// The request may have reached the server, which may have acted on it.
   MaybeSent
-  /// The server received the request and answered it.
+  /// The server received the request and answered it, or confirmed the
+  /// `listen` stream it opened.
   Completed
 }
 
@@ -738,19 +739,25 @@ type Incoming {
   Incoming(status: Int, body: BitArray, www_authenticate: Option(String))
 }
 
-type Stream {
-  Stream(
-    next: fn(Int) -> Result(Option(BitArray), Error),
+/// A stream the server has not confirmed yet, with the first frame about it.
+type Opening {
+  Opening(
+    first: BitArray,
+    confirm: fn() -> Result(Stream, Error),
     close: fn() -> Nil,
-    establish: fn() -> Result(Nil, Error),
   )
+}
+
+/// A stream the server confirmed. Its request is answered, so an end by a
+/// limit of the caller is `Completed`.
+type Stream {
+  Stream(next: fn(Int) -> Result(Option(BitArray), Error), close: fn() -> Nil)
 }
 
 type Peer {
   Peer(
     send: fn(Outgoing, Budget) -> Result(Incoming, Error),
-    /// Opens a stream and returns the first frame about it.
-    listen: fn(Outgoing, Budget) -> Result(#(BitArray, Stream), Error),
+    listen: fn(Outgoing, Budget) -> Result(Opening, Error),
     close: fn() -> Nil,
   )
 }
@@ -1142,13 +1149,7 @@ fn http_peer(
           ))
         Ok(response) ->
           case response.status {
-            200 ->
-              owned_stream(
-                sse_stream(response.body, budget.max_bytes, budget.correlation),
-                owner,
-                budget.correlation,
-              )
-              |> first_event(budget)
+            200 -> http_opening(response.body, owner, budget)
             status -> {
               let collected = body.collect(response.body, budget.max_bytes)
               body.close(response.body)
@@ -1205,57 +1206,50 @@ fn owned_failure(error: Error, stopped: Option(http_owner.Failure)) -> Error {
 }
 
 // Waits for the first event of a new stream, and closes it without one.
-fn first_event(
-  stream: Stream,
+fn http_opening(
+  stream: body.Body,
+  owner: http_owner.Owner,
   budget: Budget,
-) -> Result(#(BitArray, Stream), Error) {
-  case stream.next(remaining_ms(budget)) {
-    Ok(Some(frame)) -> Ok(#(frame, stream))
+) -> Result(Opening, Error) {
+  let read = sse_reader(stream, budget.max_bytes, budget.correlation)
+  let close = fn() {
+    body.close(stream)
+    http_owner.finish(owner)
+  }
+  let next = fn(wait, limited) {
+    use error <- result.map_error(read(wait, limited))
+    owned_failure(error, close())
+  }
+  let close = fn() {
+    let _ = close()
+    Nil
+  }
+  case next(remaining_ms(budget), MaybeSent) {
+    Ok(Some(first)) ->
+      Ok(Opening(
+        first:,
+        confirm: fn() {
+          http_owner.establish(owner)
+          |> result.replace(Stream(next: next(_, Completed), close:))
+          |> result.map_error(fn(failure) {
+            Failed(
+              case failure {
+                http_owner.TimedOut -> TimedOut(MaybeSent)
+                http_owner.Cancelled -> Cancelled(MaybeSent)
+                http_owner.HeadersFailed -> InvalidConfig(Headers)
+              },
+              budget.correlation,
+            )
+          })
+        },
+        close:,
+      ))
     Ok(None) -> {
-      stream.close()
+      close()
       Error(Failed(TimedOut(MaybeSent), budget.correlation))
     }
-    Error(error) -> {
-      stream.close()
-      Error(error)
-    }
+    Error(error) -> Error(error)
   }
-}
-
-fn owned_stream(
-  stream: Stream,
-  owner: http_owner.Owner,
-  call: Correlation,
-) -> Stream {
-  Stream(
-    next: fn(wait) {
-      case stream.next(wait) {
-        Ok(event) -> Ok(event)
-        Error(error) -> {
-          stream.close()
-          Error(owned_failure(error, http_owner.finish(owner)))
-        }
-      }
-    },
-    close: fn() {
-      stream.close()
-      let _ = http_owner.finish(owner)
-      Nil
-    },
-    establish: fn() {
-      http_owner.establish(owner)
-      |> result.map_error(fn(failure) {
-        Failed(
-          case failure {
-            http_owner.TimedOut -> TimedOut(MaybeSent)
-            http_owner.Cancelled -> Cancelled(MaybeSent)
-            http_owner.HeadersFailed -> InvalidConfig(Headers)
-          },
-          call,
-        )
-      })
-    },
-  )
 }
 
 fn www_authenticate(headers: List(#(String, String))) -> Option(String) {
@@ -1426,25 +1420,45 @@ fn is_notification(frame: BitArray) -> Bool {
 // and other fields ignored. One `next` call waits until a single deadline: a
 // chunk that completes no data event (a keepalive comment, or part of an
 // event) does not end the wait, so `Ok(None)` means only that no event
-// arrived within the requested wait.
-fn sse_stream(stream: body.Body, limit: Int, call: Correlation) -> Stream {
+// arrived within the requested wait. `limited` is the evidence when a limit of
+// the caller ends the stream.
+fn sse_reader(
+  stream: body.Body,
+  limit: Int,
+  call: Correlation,
+) -> fn(Int, Evidence) -> Result(Option(BitArray), Error) {
   let buffer = process.new_subject()
   process.send(buffer, <<>>)
-  Stream(
-    establish: fn() { Ok(Nil) },
-    next: fn(wait_ms) {
-      let assert Ok(pending) = process.receive(buffer, 0)
-      let deadline = monotonic_ms() + wait_ms
-      let #(event, rest, outcome) =
-        next_event(stream, pending, deadline, limit, call)
-      process.send(buffer, rest)
-      case outcome {
-        Error(error) -> Error(error)
-        Ok(Nil) -> Ok(event)
-      }
-    },
-    close: fn() { body.close(stream) },
-  )
+  fn(wait_ms, limited) {
+    let assert Ok(pending) = process.receive(buffer, 0)
+    let deadline = monotonic_ms() + wait_ms
+    let #(event, rest, outcome) =
+      next_event(
+        stream,
+        pending,
+        deadline,
+        limit,
+        stream_failure(_, limited, limit, call),
+        call,
+      )
+    process.send(buffer, rest)
+    result.replace(outcome, event)
+  }
+}
+
+// Silence, unlike the deadline, is no limit of this stream but a sign of a lost
+// server.
+fn stream_failure(
+  failure: gun_error.Failure,
+  limited: Evidence,
+  limit: Int,
+  call: Correlation,
+) -> Error {
+  case gun_error.reason(failure), gun_error.kind(failure) {
+    gun_error.DeadlineExceeded, _ -> Failed(TimedOut(limited), call)
+    _, gun_error.CancelledLocally -> Failed(Cancelled(limited), call)
+    _, _ -> gun_failure(failure, limit, call)
+  }
 }
 
 fn next_event(
@@ -1452,13 +1466,14 @@ fn next_event(
   pending: BitArray,
   deadline: Int,
   limit: Int,
+  failed: fn(gun_error.Failure) -> Error,
   call: Correlation,
 ) -> #(Option(BitArray), BitArray, Result(Nil, Error)) {
   case split_event(pending) {
     Some(#(event, rest)) ->
       case event_data(event) {
         Some(data) -> #(Some(data), rest, Ok(Nil))
-        None -> next_event(stream, rest, deadline, limit, call)
+        None -> next_event(stream, rest, deadline, limit, failed, call)
       }
     None ->
       case bit_array.byte_size(pending) > limit {
@@ -1477,6 +1492,7 @@ fn next_event(
                 <<pending:bits, chunk:bits>>,
                 deadline,
                 limit,
+                failed,
                 call,
               )
             Ok(Some(body.End(_))) -> #(
@@ -1484,11 +1500,7 @@ fn next_event(
               pending,
               Error(Failed(ConnectionClosed(Completed), call)),
             )
-            Error(failure) -> #(
-              None,
-              pending,
-              Error(gun_failure(failure, limit, call)),
-            )
+            Error(failure) -> #(None, pending, Error(failed(failure)))
           }
       }
   }
@@ -1568,7 +1580,7 @@ fn owned_peer(
         cancellation: budget.cancellation,
       )
       |> result.map(fn(frame) { Incoming(200, frame, None) })
-      |> result.map_error(exchange_failure(_, budget.correlation))
+      |> result.map_error(exchange_failure(_, MaybeSent, budget.correlation))
     },
     listen: fn(out, budget) {
       let key = key(out)
@@ -1582,8 +1594,14 @@ fn owned_peer(
         }),
         cancellation: budget.cancellation,
       )
-      |> result.map(fn(first) { #(first, exchange_stream(owner, key, budget)) })
-      |> result.map_error(exchange_failure(_, budget.correlation))
+      |> result.map(fn(first) {
+        Opening(
+          first:,
+          confirm: fn() { Ok(exchange_stream(owner, key, budget)) },
+          close: fn() { exchanges.give_up(owner, key) },
+        )
+      })
+      |> result.map_error(exchange_failure(_, MaybeSent, budget.correlation))
     },
     close: fn() { exchanges.close(owner) },
   )
@@ -1596,7 +1614,6 @@ fn exchange_stream(
   budget: Budget,
 ) -> Stream {
   Stream(
-    establish: fn() { Ok(Nil) },
     next: fn(wait_ms) {
       exchanges.next(
         owner,
@@ -1604,25 +1621,27 @@ fn exchange_stream(
         until: monotonic_ms() + wait_ms,
         cancellation: budget.cancellation,
       )
-      |> result.map_error(exchange_failure(_, budget.correlation))
+      |> result.map_error(exchange_failure(_, Completed, budget.correlation))
     },
     close: fn() { exchanges.give_up(owner, key) },
   )
 }
 
-fn exchange_failure(failure: exchanges.Failure, call: Correlation) -> Error {
-  let ended = fn(cause, evidence) {
-    case cause {
-      exchanges.OutOfTime -> TimedOut(evidence)
-      exchanges.GivenUp -> Cancelled(evidence)
-      exchanges.Disconnected | exchanges.Violated(_) ->
-        ConnectionClosed(evidence)
-    }
-  }
+// `limited` is the evidence when a limit of the caller ended a written exchange.
+fn exchange_failure(
+  failure: exchanges.Failure,
+  limited: Evidence,
+  call: Correlation,
+) -> Error {
   let reason = case failure {
-    exchanges.Unsent(cause) -> ended(cause, NotSent)
+    exchanges.Unsent(exchanges.OutOfTime) -> TimedOut(NotSent)
+    exchanges.Unsent(exchanges.GivenUp) -> Cancelled(NotSent)
+    exchanges.Unsent(exchanges.Disconnected)
+    | exchanges.Unsent(exchanges.Violated(_)) -> ConnectionClosed(NotSent)
+    exchanges.Ended(exchanges.OutOfTime) -> TimedOut(limited)
+    exchanges.Ended(exchanges.GivenUp) -> Cancelled(limited)
+    exchanges.Ended(exchanges.Disconnected) -> ConnectionClosed(MaybeSent)
     exchanges.Ended(exchanges.Violated(detail)) -> MalformedResponse(detail)
-    exchanges.Ended(cause) -> ended(cause, MaybeSent)
     exchanges.Refused(exchanges.TooLarge) ->
       InvalidArguments("the request exceeds the server's frame limits")
     exchanges.Refused(exchanges.Busy(limit)) -> TooManyPendingCalls(limit)
@@ -2842,7 +2861,10 @@ pub opaque type Subscription {
 /// covers dynamic headers, transport opening and acknowledgement. The relative
 /// timeout stops applying after acknowledgement; over HTTP the established
 /// stream lasts until the listen timeout (`with_listen_timeout`), and explicit
-/// absolute deadlines and cancellation continue to apply to it.
+/// absolute deadlines and cancellation continue to apply to it. When one of
+/// these ends it, the evidence is `Completed`, because the server had
+/// confirmed the stream. `is_retryable` is then `False`: to go on, open a new
+/// stream with `listen`.
 pub fn listen(
   client: Client,
   notifications: List(Notification),
@@ -2855,17 +2877,17 @@ pub fn listen(
       #("notifications", v2026.filter_to_json(subs.filter_of(notifications))),
     ])
   let budget = budget(client, call)
-  use #(first, stream) <- result.try(client.peer.listen(
+  use opening <- result.try(client.peer.listen(
     Outgoing(body, id, "subscriptions/listen", None, Ok([])),
     budget,
   ))
   let opened = {
-    use confirmed <- result.try(acknowledgement(first, id, call))
-    use Nil <- result.map(stream.establish())
+    use confirmed <- result.try(acknowledgement(opening.first, id, call))
+    use stream <- result.map(opening.confirm())
     Subscription(stream, id, confirmed, call)
   }
   use error <- result.map_error(opened)
-  stream.close()
+  opening.close()
   error
 }
 

@@ -62,6 +62,37 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A stdio or in-process stream ends at its view's deadline even when nobody reads
   it. A second read after that deadline fails with `ConnectionClosed(Completed)`;
   it used to say `TimedOut(MaybeSent)`.
+- **A `listen` stream that ends by your own limit now fails with `Completed`
+  instead of `MaybeSent`.** Your limits are the view's deadline, the listen
+  timeout (1 hour by default, over HTTP), a cancellation and `client.close`. The
+  server had confirmed the stream, so nothing is in doubt. `is_retryable` is now
+  `False` for these ends, so a program that reconnects only when it says `True`
+  stops reconnecting. Before:
+
+  ```gleam
+  Error(error) ->
+    case client.is_retryable(error, idempotent: True) {
+      True -> listen_again()
+      False -> Error(error)
+    }
+  ```
+
+  After, name the end that should open a new stream:
+
+  ```gleam
+  Error(error) ->
+    case client.reason(error) {
+      client.TimedOut(client.Completed) -> listen_again()
+      _ ->
+        case client.is_retryable(error, idempotent: True) {
+          True -> listen_again()
+          False -> Error(error)
+        }
+    }
+  ```
+
+  A stream that failed because the server was lost or silent keeps `MaybeSent`.
+
 - A stream that has ended keeps up to 256 unread notifications until it is read
   to its end or closed, or its caller exits. Stdio does not limit how many such
   streams a client keeps.

@@ -816,6 +816,8 @@ pub fn in_process_closed_stream_reports_its_end_test() {
 
 pub fn in_process_listen_ends_at_its_view_deadline_test() {
   let peer = testing.connect(server.new([]), Nil)
+  // The first request loads code, which must not cost the stream its time.
+  let assert Ok(_) = client.discover(peer)
   let assert Ok(subscription) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])

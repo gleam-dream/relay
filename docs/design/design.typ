@@ -463,7 +463,7 @@
       [ToolResult], [Succeeded(output,content), ToolFailed(content,structured), InputRequired(requests,state,continuation)], [Continue interaction or choose lossy output projection.],
       [NotSent], [Configuration, pre-send refusal, invalid input, overload; no request sent], [Retry only within caller policy and remaining budget.],
       [MaybeSent], [Lost/oversized/malformed response or in-flight timeout/cancellation], [Mutating work may have happened; use principal+key receipts or reconciliation.],
-      [Completed], [HTTP status / RPC answer / tool result / input request observed], [Completion is exchange evidence; tool failure can follow effects.],
+      [Completed], [HTTP status / RPC answer / tool result / input request observed; a confirmed listen stream ended by its deadline, listen timeout or cancellation], [Completion is exchange evidence; tool failure can follow effects.],
       [Output projection], [require retains transport error and classifies refusal/needs-input; require_discovered uses actual presence], [InputRequired projection discards the continuation deliberately; text projection discards nontext media.],
     ))
     #md-table(3, (
@@ -483,7 +483,7 @@
     #points(
       [list_raw preserves exact item values while retaining the same page/item bounds and repeated-cursor protection. call_raw returns the exact result value through the same request validation, evidence and controls; tools/call, prompts/get and resources/read require a routing name, while other methods reject one. Raw access does not bypass revision or transport admission.],
       [Error Kind remains closed: Configuration, Unreachable, Timeout, Cancellation, Overloaded, Rejected, Protocol, InvalidInput, TooLarge. Detailed Reason includes status and WWW-Authenticate, RPC code/message/data, version, input and limit detail, and delivery evidence. Log describe_error with error_correlation; never branch on prose.],
-      [is_retryable is an advisory classification, not a retry loop or effect proof. NotSent unreachable/timeout and overload can be retried; MaybeSent unreachable/timeout requires application-approved idempotence; 429/503 retain explicit HTTP status. Read-only hints from untrusted peers do not supply that approval.],
+      [is_retryable is an advisory classification, not a retry loop or effect proof. NotSent unreachable/timeout and overload can be retried; MaybeSent unreachable/timeout requires application-approved idempotence; a confirmed stream that ended by a limit of the caller is Completed and not retryable, so the caller opens a new one; 429/503 retain explicit HTTP status. Read-only hints from untrusted peers do not supply that approval.],
       [Input methods Elicitation, Sampling and Roots are configured explicitly; no responders are advertised by default. Handler requests are filtered to client capability; unsupported incoming methods fail instead of automatically executing local capabilities. A #term("term-continuation") retains its origin rather than retargeting subsequent answers.],
       [Connection copies share lifetime. Views attach an absolute deadline, cancellation token, correlation or idempotency key without creating resources. Borrowed HTTP Gun correlation can supply the base view; invalid wire correlation stays local.],
       [Absent discovered structuredContent is None, including continuation rounds; explicit null is Some(Null). output.require_discovered projects text only on actual absence and does not inspect outputSchema to invent presence. See #adr(5).],
