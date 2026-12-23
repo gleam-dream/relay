@@ -54,7 +54,14 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Listens that wait behind a stdio call count against `with_max_pending_calls`.
   One more fails with `TooManyPendingCalls`; before, only calls counted.
 - A stdio or in-process stream ends at its view's deadline even when nobody reads
-  it.
+  it. A second read after that deadline fails with `ConnectionClosed(Completed)`;
+  it used to say `TimedOut(MaybeSent)`.
+- A stream that has ended keeps up to 256 unread notifications until it is read
+  to its end or closed, or its caller exits. Stdio does not limit how many such
+  streams a client keeps.
+- A stdio call or listen that still waits for its turn at `client.close` fails
+  with `Cancelled(NotSent)`. It used to say `MaybeSent`.
+- A stdio listen that waits for its acknowledgement no longer holds up calls.
 
 ### Fixed
 
@@ -101,14 +108,23 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   request behind a full pipe is not sent, and reports `NotSent` when its time runs
   out. Before, each such request was queued in memory, and `client.close` left a
   process behind until the child read again.
+- A stdio child that exits without reading a large request fails that call at
+  once. The call used to wait for its timeout.
+- Closing many stdio streams at once no longer makes the next call fail with
+  `TooManyPendingCalls`.
 - In-process calls no longer leave a message in the mailbox of their caller.
 - An in-process call or listen keeps its deadline while a
   `server.with_tool_access` callback is slow. It used to wait for the callback.
 - Reading an in-process stream after `close_subscription` fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`.
 - A server at its exchange limit still accepts `notifications/cancelled`.
-- A handler mounted with `http.handle` reads `Host` with the parser it uses for
+- The HTTP server reads the whole `Host` header with the parser it uses for
   `Origin`. It refuses text after a bracketed address, such as
-  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port of
-  more than five digits or above 65535, and an IPv6 address without brackets. A listener started with
-  `http.start` still checks only the part of `Host` before its first colon.
+  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port of more than
+  five digits or above 65535, and an IPv6 address without brackets. A listener started with
+  `http.start` used to check only the part before the first colon, so it accepted
+  `localhost:80.evil.example`.
+- A listener bound to an IPv6 address, such as `::1`, answers requests to its own
+  address. It used to refuse them with 403.
+- A mounted handler checks the `Host` header, and `request.host` only when there
+  is no such header. It refuses a request with more than one.
