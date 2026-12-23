@@ -34,9 +34,9 @@ import relay/internal/wait
 
 const max_buffered_frames = 256
 
-// How many given-up ids are remembered, of calls and of closed streams. Ids
-// are unique, so forgetting the oldest only matters for a response more than
-// this many cancellations late.
+// How many ids are remembered of given-up calls that were not answered yet,
+// and as many of closed streams. Ids are unique, so forgetting the oldest only
+// matters for a response more than this many cancellations late.
 const max_abandoned = 256
 
 /// Why a request failed.
@@ -113,8 +113,12 @@ type State {
     /// The listen streams that were written and not closed, by id, each with
     /// the monitor of its caller.
     open: Dict(String, process.Monitor),
-    /// Ids whose caller gave up, newest first, at most `max_abandoned`.
+    /// Ids of calls whose caller gave up and that were not answered yet,
+    /// newest first, at most `max_abandoned`.
     abandoned: List(String),
+    /// Ids of closed streams, newest first, at most `max_abandoned`. Apart from
+    /// calls, so that many short streams cannot displace a slow call.
+    closed: List(String),
     subject: Subject(Message),
     /// Messages for the owner. The exit of an open stream's caller arrives
     /// here as that caller's `GiveUp`.
@@ -171,6 +175,7 @@ pub fn connect(
         notifications: [],
         open: dict.new(),
         abandoned: [],
+        closed: [],
         subject: subject,
         mailbox: mailbox,
         max_frame_bytes: max_frame_bytes,
@@ -596,40 +601,67 @@ fn drop_stream(state: State, id: String) -> State {
 // Ends an exchange that is not in progress. An open stream is known to the
 // child; anything else is still waiting in the mailbox or was answered.
 fn give_up(state: State, id: String) -> State {
-  case dict.has_key(state.open, id) {
-    True -> withdraw(state, id)
-    False -> abandon(state, id)
+  case dict.has_key(state.open, id), list.contains(state.closed, id) {
+    True, _ -> {
+      tell_cancelled(state, id)
+      let state = drop_stream(state, id)
+      State(..state, closed: remember(state.closed, id)) |> discard_unread
+    }
+    False, True -> state
+    False, False -> abandon(state, id)
   }
 }
 
-// Tells the child that a written exchange ended.
+// Tells the child that the call it was sent has ended.
 fn withdraw(state: State, id: String) -> State {
+  tell_cancelled(state, id)
+  abandon(state, id)
+}
+
+fn tell_cancelled(state: State, id: String) -> Nil {
   case state.port {
     Some(port) -> send_command(port, cancellation_frame(id))
     None -> Nil
   }
-  abandon(state, id)
 }
 
 fn abandon(state: State, id: String) -> State {
-  let others = list.filter(state.abandoned, fn(found) { found != id })
-  let state =
-    State(
-      ..drop_stream(state, id),
-      abandoned: list.take([id, ..others], max_abandoned),
-    )
-  State(
-    ..state,
-    frames: list.filter(state.frames, expected(state, _)),
-    notifications: list.filter(state.notifications, expected(state, _)),
-  )
+  State(..state, abandoned: remember(state.abandoned, id)) |> discard_unread
+}
+
+fn remember(ids: List(String), id: String) -> List(String) {
+  let others = list.filter(ids, fn(found) { found != id })
+  list.take([id, ..others], max_abandoned)
+}
+
+// Drops the buffered frames that nobody may still read.
+fn discard_unread(state: State) -> State {
+  let #(state, frames) = still_read(state, state.frames)
+  let #(state, notifications) = still_read(state, state.notifications)
+  State(..state, frames: frames, notifications: notifications)
+}
+
+// The frames that somebody may still read. A given-up call that was answered
+// is forgotten, so it takes no place among the remembered ids.
+fn still_read(
+  state: State,
+  frames: List(BitArray),
+) -> #(State, List(BitArray)) {
+  let #(kept, dropped) = list.partition(frames, expected(state, _))
+  let answered = list.map(dropped, response_id)
+  let abandoned =
+    list.filter(state.abandoned, fn(id) {
+      !list.contains(answered, Ok(Some(id)))
+    })
+  #(State(..state, abandoned: abandoned), kept)
 }
 
 // Whether somebody may still read this frame.
 fn expected(state: State, frame: BitArray) -> Bool {
   case subscription_id(frame), response_id(frame) {
     Ok(id), _ -> dict.has_key(state.open, id)
-    _, Ok(Some(id)) -> !list.contains(state.abandoned, id)
+    _, Ok(Some(id)) ->
+      !list.contains(state.abandoned, id) && !list.contains(state.closed, id)
     _, _ -> True
   }
 }
@@ -889,8 +921,8 @@ fn collect(state: State, chunk: BitArray) -> Result(State, String) {
       }
     }),
   )
-  let combined =
-    list.append(state.frames, list.filter(frames, expected(state, _)))
+  let #(state, frames) = still_read(state, frames)
+  let combined = list.append(state.frames, frames)
   case list.length(combined) > max_buffered_frames {
     True -> Error("the frame buffer exceeded its bound")
     False -> Ok(State(..state, framer: framer, frames: combined))
@@ -932,6 +964,7 @@ fn clear(state: State) -> State {
     frames: [],
     notifications: [],
     abandoned: [],
+    closed: [],
   )
 }
 

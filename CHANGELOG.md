@@ -27,10 +27,12 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Over HTTP, an annotated argument that is not a string, boolean, integer or
   null is refused with `InvalidArguments` before sending.
 
-- An in-process call or listen stream whose caller exits is cancelled, as on
-  stdio.
+- An in-process call is cancelled when its caller exits, as on stdio. A listen
+  stream is cancelled when the process that opened it exits, on stdio and in
+  process, even if another process reads it.
 - `next_notification` on a stream of an exited stdio child fails with
-  `ConnectionClosed` instead of returning `Ok(None)`.
+  `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
+  the application closed reports the same; it used to say `NotSent`.
 
 ### Fixed
 
