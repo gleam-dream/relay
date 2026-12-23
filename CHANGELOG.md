@@ -68,6 +68,11 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A stdio or in-process call after `close` fails at once with
   `ConnectionClosed(NotSent)`. It used to wait for its timeout on stdio and to
   crash the caller in process.
+- Over HTTP, a request above 1 MiB fails with `InvalidArguments` and `NotSent`.
+  It used to fail with `ResponseTooLarge`, although nothing was sent. HTTP Gun
+  sets this limit; raise it with a client of your own and
+  `client.with_http_client`. Headers above its limits fail with
+  `InvalidConfig(Headers)`.
 - An in-process call is limited only by the client's timeout and deadline. It
   used to fail after 30 seconds with an internal error, whatever the timeout.
 - **A stdio call that times out no longer closes the child.** Only that call

@@ -65,6 +65,7 @@
 //// | connect | 10 s | `with_connect_timeout` |
 //// | HTTP listen stream lifetime | 1 h | `with_listen_timeout`, per call `with_deadline` |
 //// | response size | 1 MiB | `with_max_response_bytes` |
+//// | HTTP request size | 1 MiB, then `InvalidArguments` | HTTP Gun's `with_max_request_body_bytes`, through `with_http_client` |
 //// | listings | 256 pages, 10,000 items | `with_listing_limits` |
 //// | stdio pending calls | 64, then `TooManyPendingCalls` | `with_max_pending_calls` |
 //// | input methods advertised | none | `with_input_methods` |
@@ -348,7 +349,9 @@ pub fn with_connect_timeout(config: Config, timeout: Duration) -> Config {
   Config(..config, connect_timeout: timeout)
 }
 
-/// The largest response, or listen event, the client reads.
+/// The largest response, or listen event, the client reads. Over HTTP, an
+/// event of a `listen` stream that arrives in many pieces costs time that grows
+/// with the square of its size.
 pub fn with_max_response_bytes(config: Config, bytes: Int) -> Config {
   Config(..config, max_response_bytes: bytes)
 }
@@ -494,8 +497,8 @@ pub type Reason {
   UnsupportedVersion(supported: List(String))
   /// The server asked for an input method this client did not advertise.
   UnsupportedInputRequest(method: String)
-  /// The arguments could not be encoded or are not a JSON object; `detail`
-  /// is for logs only.
+  /// The arguments could not be encoded, are not a JSON object, or make the
+  /// request larger than the transport sends; `detail` is for logs only.
   InvalidArguments(detail: String)
   /// `resume` needs exactly one JSON object response per request key.
   InvalidInputResponses
@@ -1258,6 +1261,7 @@ fn gun_failure(
     gun_error.NotSent -> NotSent
     gun_error.MaybeSent -> MaybeSent
   }
+  use <- option.lazy_unwrap(request_too_large(failure, call))
   case gun_error.kind(failure) {
     gun_error.InvalidInput -> Failed(InvalidConfig(Headers), call)
     gun_error.Refused -> Failed(Refused, call)
@@ -1271,6 +1275,21 @@ fn gun_failure(
       }
     gun_error.Unavailable | gun_error.Misuse | gun_error.Playback ->
       Failed(ConnectionClosed(evidence), call)
+  }
+}
+
+// HTTP Gun refuses a request over its limits before it connects.
+fn request_too_large(
+  failure: gun_error.Failure,
+  call: Correlation,
+) -> Option(Error) {
+  case gun_error.reason(failure) {
+    gun_error.LimitExceeded(gun_error.RequestBodyBytes, ..) ->
+      Some(Failed(InvalidArguments(gun_error.describe(failure)), call))
+    gun_error.LimitExceeded(gun_error.RequestHeaderBytes, ..)
+    | gun_error.LimitExceeded(gun_error.RequestHeaderCount, ..) ->
+      Some(Failed(InvalidConfig(Headers), call))
+    _ -> None
   }
 }
 
