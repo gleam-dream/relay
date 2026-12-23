@@ -16,6 +16,7 @@ import mist
 import relay/client
 import relay/http
 import relay/server
+import relay/subscriptions
 import relay/tool
 
 fn named_input() -> Codec(String) {
@@ -172,5 +173,18 @@ pub fn call_finds_a_response_whose_blank_line_ends_in_the_next_chunk_test() {
 
   let assert Ok(client.Succeeded("echo: split", _)) =
     client.call(peer, echo_definition(), "split")
+  client.close(peer)
+}
+
+// The server closed the stream without confirming it, so the client cannot know
+// what became of the request.
+pub fn listen_whose_stream_ends_before_its_first_event_is_in_doubt_test() {
+  let seen = process.new_subject()
+  let peer = connect_port(start_chunked_server(seen, Ends, fn(_) { [] }))
+
+  let assert Error(ended) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  let assert client.ConnectionClosed(client.MaybeSent) = client.reason(ended)
+  assert client.is_retryable(ended, idempotent: True)
   client.close(peer)
 }

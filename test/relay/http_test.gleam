@@ -1715,6 +1715,55 @@ pub fn listen_streams_of_a_closed_client_end_as_completed_test() {
   http.stop(listener)
 }
 
+// The caller ended nothing here: its HTTP client went away under the stream.
+pub fn a_listen_stream_whose_http_client_died_is_in_doubt_test() {
+  let listener = http.new(echo_server()) |> started
+  let guns = process.new_subject()
+  // HTTP Gun is linked to the process that starts it, and dies with it.
+  let holder =
+    process.spawn_unlinked(fn() {
+      let assert Ok(gun) =
+        gun_config.default()
+        |> gun_config.with_destination(
+          destination.default() |> destination.allow_loopback,
+        )
+        |> http_gun.start
+      process.send(guns, gun)
+      process.sleep_forever()
+    })
+  let assert Ok(gun) = process.receive(guns, 2000)
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) = config |> client.with_http_client(gun) |> client.connect
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  process.kill(holder)
+  let assert Error(client.Cancelled(client.MaybeSent)) =
+    wait_for_notification(subscription, monotonic_ms() + 2000)
+    |> reason_support.of
+  http.stop(listener)
+}
+
+pub fn a_listen_stream_whose_connecting_process_died_is_in_doubt_test() {
+  let listener = http.new(echo_server()) |> started
+  let peers = process.new_subject()
+  let connector =
+    process.spawn_unlinked(fn() {
+      process.send(peers, connect(listener))
+      process.sleep_forever()
+    })
+  let assert Ok(peer) = process.receive(peers, 2000)
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  process.kill(connector)
+  let assert Error(client.Cancelled(client.MaybeSent)) =
+    wait_for_notification(subscription, monotonic_ms() + 2000)
+    |> reason_support.of
+  http.stop(listener)
+}
+
 // Silence is a sign of a lost server and not a limit of this stream, so a
 // client that reconnects must still learn that it may.
 pub fn a_silent_listen_stream_stays_retryable_test() {
