@@ -814,6 +814,32 @@ pub fn request_behind_a_full_pipe_is_not_sent_test() {
   client.close(peer)
 }
 
+/// The write that a child never took ends with its connection, so it holds no
+/// later call.
+pub fn connection_lost_with_a_full_pipe_fails_later_calls_at_once_test() {
+  list.each(
+    ["sleep 1", "sleep 1; echo garbage; exec cat >/dev/null"],
+    fn(script) {
+      let assert Ok(peer) =
+        client.stdio("/bin/sh", ["-c", script]) |> client.connect
+      let call = fn(size) {
+        client.with_deadline(peer, deadline.after(duration.seconds(3)))
+        |> client.call(large(), string.repeat("x", size))
+        |> reason_support.of
+      }
+      let assert Error(lost) = call(600_000)
+      assert case lost {
+        client.ConnectionClosed(client.MaybeSent)
+        | client.MalformedResponse(..) -> True
+        _ -> False
+      }
+        as string.inspect(lost)
+      assert call(1) == Error(client.ConnectionClosed(client.NotSent))
+      client.close(peer)
+    },
+  )
+}
+
 pub fn close_leaves_no_process_behind_a_full_pipe_test() {
   let before = list.length(processes())
   let peer = connect()
