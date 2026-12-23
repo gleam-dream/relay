@@ -503,3 +503,45 @@ pub fn cancelled_queued_requests_are_never_written_however_many_test() {
   assert answer(peer, "count") == "0"
   client.close(peer)
 }
+
+pub fn timed_out_call_ends_only_itself_test() {
+  let peer = connect()
+  assert answer(peer, "count") == "0"
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.call(scripted("late"), 0)
+    |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn timed_out_listen_ends_only_itself_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
+    |> client.connect
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+    |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn work_that_already_ended_is_never_written_test() {
+  let peer = connect()
+  let expired =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, scripted("mutate"), 0) |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, scripted("mutate"), 0) |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, [subscriptions.ToolsListChanged])
+    |> reason_support.of
+  assert answer(peer, "count") == "0"
+  assert answer(peer, "cancels") == "0"
+  client.close(peer)
+}

@@ -616,6 +616,42 @@ pub fn in_process_deadline_and_cancellation_cancel_the_handler_test() {
 
 // A view may allow more time than the client's timeout; the shorter one wins
 // and the handler is told.
+pub fn in_process_work_that_already_ended_starts_no_handler_test() {
+  let started = process.new_subject()
+  let recording =
+    echo_definition()
+    |> tool.handle(fn(name) {
+      process.send(started, name)
+      Ok(name)
+    })
+  let peer = testing.connect(server.new([recording]), Nil)
+  let expired =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, echo_definition(), "expired") |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, echo_definition(), "cancelled") |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, [subscriptions.ToolsListChanged])
+    |> reason_support.of
+  let assert Error(Nil) = process.receive(started, 200)
+  client.close(peer)
+}
+
+pub fn in_process_overload_is_too_many_pending_calls_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  let listen = fn() { client.listen(peer, [subscriptions.ToolsListChanged]) }
+  let opened = list.repeat(Nil, 100) |> list.map(fn(_) { listen() })
+  assert list.all(opened, result.is_ok)
+  let assert Error(error) = listen()
+  let assert client.TooManyPendingCalls(100) = client.reason(error)
+  assert client.kind(error) == client.Overloaded
+  client.close(peer)
+}
+
 pub fn in_process_timeout_ends_a_call_whose_view_allows_more_test() {
   let observed = process.new_subject()
   let assert Ok(peer) =
