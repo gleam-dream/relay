@@ -43,6 +43,49 @@ pub fn is_named(parameter: Parameter) -> Bool {
   parameter.header != prefix
 }
 
+/// This input schema with `x-mcp-header` set on the property that `path` names
+/// from the root. Fails when there is no such property, and as `check` does.
+pub fn annotate(
+  schema: Value,
+  path: List(String),
+  header: String,
+) -> Result(Value, String) {
+  use annotated <- result.try(
+    at_property(schema, path, fn(property) {
+      list.key_set(property, "x-mcp-header", value.String(header))
+    })
+    |> result.replace_error("on a property that the input schema does not have"),
+  )
+  check(annotated) |> result.replace(annotated)
+}
+
+// Changes the members of the property schema that `path` names.
+fn at_property(
+  schema: Value,
+  path: List(String),
+  change: fn(List(#(String, Value))) -> List(#(String, Value)),
+) -> Result(Value, Nil) {
+  case schema, path {
+    value.Object(members), [name, ..rest] -> {
+      use properties <- result.try(case list.key_find(members, "properties") {
+        Ok(value.Object(properties)) -> Ok(properties)
+        _ -> Error(Nil)
+      })
+      use property <- result.try(list.key_find(properties, name))
+      use changed <- result.map(case rest, property {
+        [], value.Object(members) -> Ok(value.Object(change(members)))
+        [], _ -> Error(Nil)
+        _, _ -> at_property(property, rest, change)
+      })
+      list.key_set(properties, name, changed)
+      |> value.Object
+      |> list.key_set(members, "properties", _)
+      |> value.Object
+    }
+    _, _ -> Error(Nil)
+  }
+}
+
 /// Whether MCP allows every `x-mcp-header` annotation in this input schema.
 /// The error says what is wrong. An HTTP client must not use such a tool.
 pub fn check(schema: Value) -> Result(Nil, String) {
