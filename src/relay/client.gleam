@@ -1177,7 +1177,7 @@ fn http_peer(
     close: fn() {
       case owned {
         True -> {
-          option.map(lifetime, process.kill)
+          option.map(lifetime, http_owner.end_peer)
           http_gun.stop(gun)
         }
         False -> Nil
@@ -1190,7 +1190,7 @@ fn header_failure(failure: http_owner.Failure, call: Correlation) -> Error {
   Failed(
     case failure {
       http_owner.TimedOut -> TimedOut(NotSent)
-      http_owner.Cancelled -> Cancelled(NotSent)
+      http_owner.Cancelled | http_owner.Orphaned -> Cancelled(NotSent)
       http_owner.HeadersFailed -> InvalidConfig(Headers)
     },
     call,
@@ -1216,9 +1216,9 @@ fn http_opening(
     body.close(stream)
     http_owner.finish(owner)
   }
-  let next = fn(wait, limited) {
-    use error <- result.map_error(read(wait, limited))
-    owned_failure(error, close())
+  let next = fn(wait, known) {
+    use failed <- result.map_error(read(wait, known))
+    failed(close())
   }
   let close = fn() {
     let _ = close()
@@ -1235,7 +1235,8 @@ fn http_opening(
             Failed(
               case failure {
                 http_owner.TimedOut -> TimedOut(MaybeSent)
-                http_owner.Cancelled -> Cancelled(MaybeSent)
+                http_owner.Cancelled | http_owner.Orphaned ->
+                  Cancelled(MaybeSent)
                 http_owner.HeadersFailed -> InvalidConfig(Headers)
               },
               budget.correlation,
@@ -1420,44 +1421,46 @@ fn is_notification(frame: BitArray) -> Bool {
 // and other fields ignored. One `next` call waits until a single deadline: a
 // chunk that completes no data event (a keepalive comment, or part of an
 // event) does not end the wait, so `Ok(None)` means only that no event
-// arrived within the requested wait. `limited` is the evidence when a limit of
-// the caller ends the stream.
+// arrived within the requested wait. `known` is what the client knows of the
+// request when the caller or the server ends the stream.
 fn sse_reader(
   stream: body.Body,
   limit: Int,
   call: Correlation,
-) -> fn(Int, Evidence) -> Result(Option(BitArray), Error) {
+) -> fn(Int, Evidence) -> Result(Option(BitArray), StreamFailure) {
   let buffer = process.new_subject()
   process.send(buffer, <<>>)
-  fn(wait_ms, limited) {
+  fn(wait_ms, known) {
     let assert Ok(pending) = process.receive(buffer, 0)
     let deadline = monotonic_ms() + wait_ms
     let #(event, rest, outcome) =
-      next_event(
-        stream,
-        pending,
-        deadline,
-        limit,
-        stream_failure(_, limited, limit, call),
-        call,
-      )
+      next_event(stream, pending, deadline, limit, known, call)
     process.send(buffer, rest)
     result.replace(outcome, event)
   }
 }
 
-// Silence, unlike the deadline, is no limit of this stream but a sign of a lost
-// server.
+/// Why a stream failed, once its request owner tells what the caller ended.
+type StreamFailure =
+  fn(Option(http_owner.Failure)) -> Error
+
+// Only an end that the caller chose is `known`. Any other, such as silence or
+// the loss of the HTTP client, leaves the stream in doubt.
 fn stream_failure(
   failure: gun_error.Failure,
-  limited: Evidence,
+  known: Evidence,
   limit: Int,
   call: Correlation,
-) -> Error {
-  case gun_error.reason(failure), gun_error.kind(failure) {
-    gun_error.DeadlineExceeded, _ -> Failed(TimedOut(limited), call)
-    _, gun_error.CancelledLocally -> Failed(Cancelled(limited), call)
-    _, _ -> gun_failure(failure, limit, call)
+) -> StreamFailure {
+  fn(stopped) {
+    case gun_error.reason(failure), gun_error.kind(failure), stopped {
+      gun_error.DeadlineExceeded, _, _
+      | _, gun_error.CancelledLocally, Some(http_owner.TimedOut)
+      -> Failed(TimedOut(known), call)
+      _, gun_error.CancelledLocally, Some(http_owner.Cancelled) ->
+        Failed(Cancelled(known), call)
+      _, _, _ -> gun_failure(failure, limit, call)
+    }
   }
 }
 
@@ -1466,18 +1469,22 @@ fn next_event(
   pending: BitArray,
   deadline: Int,
   limit: Int,
-  failed: fn(gun_error.Failure) -> Error,
+  known: Evidence,
   call: Correlation,
-) -> #(Option(BitArray), BitArray, Result(Nil, Error)) {
+) -> #(Option(BitArray), BitArray, Result(Nil, StreamFailure)) {
   case split_event(pending) {
     Some(#(event, rest)) ->
       case event_data(event) {
         Some(data) -> #(Some(data), rest, Ok(Nil))
-        None -> next_event(stream, rest, deadline, limit, failed, call)
+        None -> next_event(stream, rest, deadline, limit, known, call)
       }
     None ->
       case bit_array.byte_size(pending) > limit {
-        True -> #(None, <<>>, Error(Failed(ResponseTooLarge(limit), call)))
+        True -> #(
+          None,
+          <<>>,
+          Error(fn(_) { Failed(ResponseTooLarge(limit), call) }),
+        )
         False ->
           case
             body.next_within(
@@ -1492,15 +1499,19 @@ fn next_event(
                 <<pending:bits, chunk:bits>>,
                 deadline,
                 limit,
-                failed,
+                known,
                 call,
               )
             Ok(Some(body.End(_))) -> #(
               None,
               pending,
-              Error(Failed(ConnectionClosed(Completed), call)),
+              Error(fn(_) { Failed(ConnectionClosed(known), call) }),
             )
-            Error(failure) -> #(None, pending, Error(failed(failure)))
+            Error(failure) -> #(
+              None,
+              pending,
+              Error(stream_failure(failure, known, limit, call)),
+            )
           }
       }
   }
@@ -2864,7 +2875,9 @@ pub opaque type Subscription {
 /// absolute deadlines and cancellation continue to apply to it. When one of
 /// these ends it, the evidence is `Completed`, because the server had
 /// confirmed the stream. `is_retryable` is then `False`: to go on, open a new
-/// stream with `listen`.
+/// stream with `listen`. A confirmed stream that the server ends fails with
+/// `ConnectionClosed(Completed)`. Over HTTP, a silent server, a failed
+/// connection or a lost HTTP client leaves `MaybeSent`.
 pub fn listen(
   client: Client,
   notifications: List(Notification),

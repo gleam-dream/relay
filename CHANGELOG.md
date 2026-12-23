@@ -91,8 +91,14 @@ This file starts after Relay 0.5.1. For earlier versions, see the
     }
   ```
 
-  A stream that failed because the server was lost or silent keeps `MaybeSent`.
+  An HTTP stream that you did not end keeps `MaybeSent`: the server goes silent,
+  the connection fails, or the HTTP client or the process that connected it
+  dies. `ConnectionClosed(Completed)` still reports a confirmed stream that the
+  server ends, and a confirmed stdio or in-process stream whose server exits.
 
+- A `listen` over HTTP whose response ends before its first event now fails with
+  `ConnectionClosed(MaybeSent)`, so `is_retryable` can be `True`. It used to say
+  `Completed`, although the server had confirmed nothing.
 - A stream that has ended keeps up to 256 unread notifications until it is read
   to its end or closed, or its caller exits. Stdio does not limit how many such
   streams a client keeps.

@@ -463,7 +463,7 @@
       [ToolResult], [Succeeded(output,content), ToolFailed(content,structured), InputRequired(requests,state,continuation)], [Continue interaction or choose lossy output projection.],
       [NotSent], [Configuration, pre-send refusal, invalid input, overload; no request sent], [Retry only within caller policy and remaining budget.],
       [MaybeSent], [Lost/oversized/malformed response or in-flight timeout/cancellation], [Mutating work may have happened; use principal+key receipts or reconciliation.],
-      [Completed], [HTTP status / RPC answer / tool result / input request observed; a confirmed listen stream ended by its deadline, listen timeout or cancellation], [Completion is exchange evidence; tool failure can follow effects.],
+      [Completed], [HTTP status / RPC answer / tool result / input request observed; a confirmed listen stream ended by its deadline, listen timeout, cancellation or client close, or by the server], [Completion is exchange evidence; tool failure can follow effects.],
       [Output projection], [require retains transport error and classifies refusal/needs-input; require_discovered uses actual presence], [InputRequired projection discards the continuation deliberately; text projection discards nontext media.],
     ))
     #md-table(3, (

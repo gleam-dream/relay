@@ -9,7 +9,10 @@ import relay/internal/wait
 
 pub type Failure {
   TimedOut
+  /// The caller cancelled the request or closed the client.
   Cancelled
+  /// The client went away, and nobody closed it.
+  Orphaned
   HeadersFailed
 }
 
@@ -36,7 +39,7 @@ type State {
   State(
     owner: Owner,
     caller: process.Monitor,
-    peer: Option(process.Monitor),
+    peer: Option(#(Pid, process.Monitor)),
     worker: Option(#(Pid, process.Monitor)),
     phase: Phase,
     opening_deadline: Int,
@@ -61,6 +64,14 @@ pub fn peer_lifetime() -> Pid {
   })
 }
 
+/// Closes the client. Every request owner that is asked later knows it.
+pub fn end_peer(peer: Pid) -> Nil {
+  process.kill(peer)
+  // Returns once the peer has taken the signal.
+  let _ = process.is_alive(peer)
+  Nil
+}
+
 pub fn acquire(
   headers: fn() -> List(#(String, String)),
   opening_deadline: Int,
@@ -82,7 +93,7 @@ pub fn acquire(
       loop(State(
         owner,
         parent,
-        option.map(peer, process.monitor),
+        option.map(peer, fn(pid) { #(pid, process.monitor(pid)) }),
         Some(#(worker, process.monitor(worker))),
         Acquiring(reply),
         opening_deadline,
@@ -101,7 +112,7 @@ pub fn token(owner: Owner) -> Token {
 pub fn finish(owner: Owner) -> Option(Failure) {
   let reason =
     ask(owner, Finish)
-    |> result.unwrap(Some(Cancelled))
+    |> result.unwrap(Some(Orphaned))
   // Nothing of the request outlives this call.
   let _ =
     wait.for(process.new_subject(), owner.pid, wait.unlimited, fn() { Nil })
@@ -136,6 +147,38 @@ fn failure(state: State) -> Option(Failure) {
     _, Some(wait.Expired) -> Some(TimedOut)
     _, Some(_) -> Some(Cancelled)
     _, None -> None
+  }
+}
+
+fn is_peer(state: State, monitor: process.Monitor) -> Bool {
+  option.map(state.peer, fn(peer) { peer.1 == monitor })
+  |> option.unwrap(False)
+}
+
+// Only `end_peer` kills the peer; otherwise it ends with the process that
+// connected the client.
+fn peer_end(reason: process.ExitReason) -> Failure {
+  case reason {
+    process.Killed -> Cancelled
+    process.Normal | process.Abnormal(_) -> Orphaned
+  }
+}
+
+// The HTTP client may tell the caller of a close before the peer's exit gets
+// here. That exit is on its way once the peer is dead, so it is waited for.
+fn final_failure(state: State) -> Option(Failure) {
+  case failure(state), state.peer {
+    None, Some(#(pid, monitor)) ->
+      case process.is_alive(pid) {
+        True -> None
+        False ->
+          process.new_selector()
+          |> process.select_specific_monitor(monitor, fn(down) {
+            Some(peer_end(down.reason))
+          })
+          |> process.selector_receive_forever
+      }
+    reason, _ -> reason
   }
 }
 
@@ -176,16 +219,17 @@ fn receive(state: State) -> Nil {
   case wait.receive(selector, limit(state)) {
     // `failure` tells why.
     Error(_) -> loop(state)
-    Ok(Down(process.ProcessDown(monitor: monitor, ..))) ->
-      case monitor == state.caller, state.peer == Some(monitor), state.phase {
+    Ok(Down(process.ProcessDown(monitor: monitor, reason: reason, ..))) ->
+      case monitor == state.caller, is_peer(state, monitor), state.phase {
         True, _, _ -> stop_worker(state.worker)
         False, True, Acquiring(reply) -> {
           stop_worker(state.worker)
-          process.send(reply, Error(Cancelled))
+          process.send(reply, Error(peer_end(reason)))
         }
+        False, True, Stopped(_) -> loop(state)
         False, True, _ -> {
           cancellation.cancel(state.owner.token)
-          loop(State(..state, phase: Stopped(Cancelled)))
+          loop(State(..state, phase: Stopped(peer_end(reason))))
         }
         False, False, Acquiring(reply) ->
           process.send(reply, Error(HeadersFailed))
@@ -207,7 +251,7 @@ fn receive(state: State) -> Nil {
         _, _, _ -> loop(state)
       }
     }
-    Ok(Finish(reply)) -> process.send(reply, failure(state))
+    Ok(Finish(reply)) -> process.send(reply, final_failure(state))
     Ok(Established(reply)) ->
       case failure(state) {
         Some(reason) -> {
