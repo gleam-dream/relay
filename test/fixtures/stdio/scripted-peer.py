@@ -7,7 +7,11 @@ Tools, all returning one text block:
 - count: the number of mutate calls received.
 - cancels: the number of notifications/cancelled received.
 - exit: exits without answering.
-subscriptions/listen is acknowledged and never notified.
+- keep: is not answered, also when it is cancelled.
+- flush: answers every kept call, then itself.
+Any other cancelled request is answered late. subscriptions/listen is
+acknowledged and never notified; with the argument "silent" it is not
+acknowledged either.
 """
 
 import json
@@ -16,6 +20,8 @@ import time
 
 mutations = 0
 cancels = 0
+kept = []
+silent = "silent" in sys.argv
 
 
 def send(message):
@@ -41,7 +47,10 @@ for line in sys.stdin:
     params = request.get("params", {})
     if method == "notifications/cancelled":
         cancels += 1
-        text(params["requestId"], "late")
+        if params["requestId"] not in kept:
+            text(params["requestId"], "late")
+    elif method == "subscriptions/listen" and silent:
+        pass
     elif method == "subscriptions/listen":
         send(
             {
@@ -65,5 +74,11 @@ for line in sys.stdin:
             text(request["id"], mutations)
         elif name == "cancels":
             text(request["id"], cancels)
+        elif name == "keep":
+            kept.append(request["id"])
+        elif name == "flush":
+            for request_id in kept:
+                text(request_id, "kept")
+            text(request["id"], "flushed")
         elif name == "exit":
             sys.exit(0)

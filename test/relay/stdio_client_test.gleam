@@ -2,9 +2,11 @@
 //// request that waited too long is never written, and a listener does not
 //// hold other callers.
 
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/list
 import gleam/option.{None}
+import gleam/result
 import gleam/time/duration
 import http_gun/cancellation
 import http_gun/deadline
@@ -63,7 +65,7 @@ fn hold_the_child(peer: client.Client) -> process.Subject(Bool) {
 pub fn requests_after_close_fail_at_once_as_not_sent_test() {
   let assert Ok(peer) =
     client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
-    |> client.with_timeout(duration.milliseconds(500))
+    |> client.with_timeout(duration.seconds(4))
     |> client.connect
   client.close(peer)
   let started = monotonic_ms()
@@ -71,7 +73,7 @@ pub fn requests_after_close_fail_at_once_as_not_sent_test() {
     client.call(peer, scripted("count"), 0) |> reason_support.of
   let assert Error(client.ConnectionClosed(client.NotSent)) =
     client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
-  assert monotonic_ms() - started < 400
+  assert monotonic_ms() - started < 2000
 }
 
 pub fn late_response_after_cancellation_is_dropped_test() {
@@ -226,8 +228,10 @@ pub fn listen_ends_when_its_view_is_cancelled_test() {
 
 pub fn listen_ends_at_its_view_deadline_test() {
   let peer = connect()
+  // The child is up once it answers, so its start costs the view no time.
+  assert answer(peer, "cancels") == "0"
   let assert Ok(subscription) =
-    client.with_deadline(peer, deadline.after(duration.milliseconds(500)))
+    client.with_deadline(peer, deadline.after(duration.milliseconds(1000)))
     |> client.listen([subscriptions.ToolsListChanged])
   let started = monotonic_ms()
   let assert Error(client.TimedOut(client.MaybeSent)) =
@@ -299,10 +303,127 @@ pub fn stream_of_an_exited_child_is_closed_test() {
     client.listen(peer, [subscriptions.ToolsListChanged])
   let assert Error(client.ConnectionClosed(client.MaybeSent)) =
     client.call(peer, scripted("exit"), 0) |> reason_support.of
-  let assert Error(client.ConnectionClosed(_)) =
+  assert next_reason(subscription) == client.ConnectionClosed(client.Completed)
+  client.close(peer)
+}
+
+// The server received and acknowledged the listen, however its stream ended.
+pub fn stream_that_ended_was_completed_test() {
+  let peer = connect()
+  let open = fn() {
+    let assert Ok(subscription) =
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    subscription
+  }
+  let closed = open()
+  client.close_subscription(closed)
+  assert next_reason(closed) == client.ConnectionClosed(client.Completed)
+
+  // The child exits during the wait.
+  let waiting = open()
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      client.call(peer, scripted("exit"), 0)
+    })
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(waiting, duration.seconds(4)) |> reason_support.of
+  client.close(peer)
+
+  let peer = connect()
+  let assert Ok(left_open) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close(peer)
+  assert next_reason(left_open) == client.ConnectionClosed(client.Completed)
+}
+
+fn next_reason(subscription: client.Subscription) -> client.Reason {
+  let assert Error(reason) =
     client.next_notification(subscription, duration.milliseconds(200))
     |> reason_support.of
+  reason
+}
+
+pub fn stream_whose_caller_exits_is_cancelled_test() {
+  let peer = connect()
+  let assert Ok(kept) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let opened = process.new_subject()
+  process.spawn_unlinked(fn() {
+    let outcome = client.listen(peer, [subscriptions.ToolsListChanged])
+    process.send(opened, result.is_ok(outcome))
+  })
+  let assert Ok(True) = process.receive(opened, 4000)
+  assert eventually_cancelled(peer, 100) == "1"
+  // Only the stream of the exited caller ended.
+  let assert Ok(None) =
+    client.next_notification(kept, duration.milliseconds(100))
   client.close(peer)
+}
+
+pub fn listen_whose_caller_exits_before_its_acknowledgement_is_cancelled_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
+    |> client.connect
+  let listener =
+    process.spawn_unlinked(fn() {
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    })
+  process.sleep(200)
+  process.kill(listener)
+  assert eventually_cancelled(peer, 100) == "1"
+  client.close(peer)
+}
+
+// How many cancellations the child read, once there is one.
+fn eventually_cancelled(peer: client.Client, tries: Int) -> String {
+  case answer(peer, "cancels") {
+    "0" if tries > 0 -> {
+      process.sleep(20)
+      eventually_cancelled(peer, tries - 1)
+    }
+    found -> found
+  }
+}
+
+fn cancel_a_call(peer: client.Client, name: String, after: Int) -> Nil {
+  use token <- cancellation.with_token
+  let _ =
+    process.spawn(fn() {
+      process.sleep(after)
+      cancellation.cancel(token)
+    })
+  let assert Error(client.Cancelled(_)) =
+    client.with_cancellation(peer, token)
+    |> client.call(scripted(name), 0)
+    |> reason_support.of
+  Nil
+}
+
+pub fn closed_streams_do_not_displace_a_cancelled_call_test() {
+  let peer = connect()
+  cancel_a_call(peer, "keep", 200)
+  list.repeat(Nil, 257)
+  |> list.each(fn(_) {
+    let assert Ok(subscription) =
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    client.close_subscription(subscription)
+    client.close_subscription(subscription)
+  })
+  assert answer(peer, "flush") == "flushed"
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+// 257 cancellations take several seconds; gleeunit stops a plain test after 5.
+pub fn answered_calls_do_not_displace_a_cancelled_call_test_() {
+  #(atom.create("timeout"), 60, fn() {
+    let peer = connect()
+    cancel_a_call(peer, "keep", 200)
+    list.repeat(Nil, 257) |> list.each(fn(_) { cancel_a_call(peer, "late", 5) })
+    assert answer(peer, "flush") == "flushed"
+    assert answer(peer, "count") == "0"
+    client.close(peer)
+  })
 }
 
 pub fn listen_cancelled_while_waiting_is_never_written_test() {

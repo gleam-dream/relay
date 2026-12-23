@@ -2530,6 +2530,8 @@ pub fn pending_call_overflow_exposes_the_call_correlation_test() {
     |> client.with_max_pending_calls(1)
     |> client.connect
   let slow = runner_property_definition("slow", "ms")
+  // `connect` does not wait for the runner to start; its first answer does.
+  let assert Ok(_) = client.call(peer, slow, 0)
   let results = process.new_subject()
   list.each([1, 2, 3], fn(index) {
     let tag = correlation.from_key("pending-" <> int.to_string(index))
