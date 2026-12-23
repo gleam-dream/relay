@@ -11,7 +11,7 @@ Tools, all returning one text block:
 - flush: answers every kept call, then itself.
 Any other cancelled request is answered late. subscriptions/listen is
 acknowledged and never notified; with the argument "silent" it is not
-acknowledged either.
+acknowledged either, and with "quiet" its cancellation is not answered.
 """
 
 import json
@@ -21,7 +21,9 @@ import time
 mutations = 0
 cancels = 0
 kept = []
+streams = set()
 silent = "silent" in sys.argv
+quiet = "quiet" in sys.argv
 
 
 def send(message):
@@ -47,11 +49,13 @@ for line in sys.stdin:
     params = request.get("params", {})
     if method == "notifications/cancelled":
         cancels += 1
-        if params["requestId"] not in kept:
+        if params["requestId"] not in kept and params["requestId"] not in streams:
             text(params["requestId"], "late")
     elif method == "subscriptions/listen" and silent:
         pass
     elif method == "subscriptions/listen":
+        if quiet:
+            streams.add(request["id"])
         send(
             {
                 "jsonrpc": "2.0",

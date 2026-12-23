@@ -400,7 +400,9 @@ fn cancel_a_call(peer: client.Client, name: String, after: Int) -> Nil {
 }
 
 pub fn closed_streams_do_not_displace_a_cancelled_call_test() {
-  let peer = connect()
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    |> client.connect
   cancel_a_call(peer, "keep", 200)
   list.repeat(Nil, 257)
   |> list.each(fn(_) {
