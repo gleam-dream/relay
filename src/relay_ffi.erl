@@ -545,10 +545,10 @@ resolve_stdio_executable(Cmd) ->
 client_port_loop(Port, GleamSubject, ParentMon) ->
     receive
         {Port, {data, Data}} ->
-            gleam@erlang@process:send(GleamSubject, {client_port_message, {port_data, Data}}),
+            gleam@erlang@process:send(GleamSubject, {port_data, Data}),
             client_port_loop(Port, GleamSubject, ParentMon);
-        {Port, {exit_status, Status}} ->
-            gleam@erlang@process:send(GleamSubject, {client_port_message, {port_exit, Status}});
+        {Port, {exit_status, _}} ->
+            gleam@erlang@process:send(GleamSubject, port_exited);
         {command, Bytes} ->
             Port ! {self(), {command, Bytes}},
             client_port_loop(Port, GleamSubject, ParentMon);
@@ -562,11 +562,11 @@ client_port_loop(Port, GleamSubject, ParentMon) ->
 
 send_stdio_client_command(Pid, Bytes) ->
     Pid ! {command, Bytes},
-    ok.
+    nil.
 
 close_stdio_client_port(Pid) ->
     Pid ! close,
-    ok.
+    nil.
 
 printable(Bin) when is_binary(Bin) -> Bin;
 printable(Term) -> unicode:characters_to_binary(io_lib:format("~p", [Term])).

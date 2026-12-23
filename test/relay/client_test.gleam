@@ -689,7 +689,8 @@ pub fn in_process_listen_ends_when_its_view_is_cancelled_test() {
 }
 
 pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
-  let peer = testing.connect(local_server(process.new_subject()), Nil)
+  let observed = process.new_subject()
+  let peer = testing.connect(local_server(observed), Nil)
   let before = mailbox_size(process.self())
   list.repeat(Nil, 100)
   |> list.each(fn(_) {
@@ -699,7 +700,8 @@ pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(100)))
     |> client.call(slow_definition(), "late")
     |> reason_support.of
-  process.sleep(300)
+  let assert Ok("cancelled") = process.receive(observed, 1000)
+  process.sleep(100)
   assert mailbox_size(process.self()) == before
   client.close(peer)
 }
@@ -1998,18 +2000,6 @@ pub fn stdio_client_redacts_its_command_test() {
   client.close(peer)
 }
 
-pub fn stdio_client_rejects_unrelated_responses_test() {
-  let assert Ok(peer) =
-    client.stdio("/bin/sh", [
-      "-c",
-      "IFS= read -r request; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"file:///ignored\"}}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":\"wrong-id\",\"result\":{}}'",
-    ])
-    |> client.connect
-  let assert Error(client.MalformedResponse(_)) =
-    client.discover(peer) |> reason_support.of
-  client.close(peer)
-}
-
 pub fn stdio_client_subscriptions_retain_ack_and_notifications_test() {
   let assert Ok(peer) =
     client.stdio("./test/fixtures/stdio/subscription-peer", [])
@@ -2108,17 +2098,6 @@ pub fn stdio_subscription_is_ordered_cancellable_and_timeout_safe_test() {
   let assert Error(_) =
     client.next_notification(second, duration.milliseconds(100))
   client.close_subscription(first)
-  client.close(peer)
-}
-
-pub fn stdio_frame_overflow_closes_the_owned_child_test() {
-  let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/overflow-peer", [])
-    |> client.connect
-  let assert Error(client.MalformedResponse(_)) =
-    client.discover(peer) |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
-    client.discover(peer) |> reason_support.of
   client.close(peer)
 }
 

@@ -33,6 +33,19 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - `next_notification` on a stream of an exited stdio child fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
   the application closed reports the same; it used to say `NotSent`.
+- **A stdio call that times out no longer closes the child.** Only that call
+  ends, and the server is told. A child that hangs stays until you call
+  `client.close`; until then each call waits out its own timeout. The same
+  holds for a listen that times out before its acknowledgement.
+- Each stdio or in-process listen stream keeps up to 256 unread notifications.
+  One more ends that stream alone, with `MalformedResponse` after its reader
+  took the 256. Before, all streams of a child shared one buffer: overflowing it
+  closed the child during a call, and lost notifications without an error
+  otherwise.
+- A stdio response that names no open request is dropped. It used to fail the
+  call in flight and close the child.
+- After a stdio child exits, a stream first returns its unread notifications and
+  then reports its end.
 
 ### Fixed
 
@@ -61,6 +74,13 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   stdio is never sent.
 - Notifications that arrive late for a closed stdio stream are dropped. They
   could overflow the buffers and end the connection.
+- A stdio listen that the server refuses reports the server's error. It used to
+  wait for its timeout and then close the child.
+- A `next_notification` that ran out during a stdio call no longer takes a later
+  notification with it, and it returns on time.
+- In-process calls no longer leave a message in the mailbox of their caller.
+- Reading an in-process stream after `close_subscription` fails with
+  `ConnectionClosed(Completed)` instead of returning `Ok(None)`.
 - A server at its exchange limit still accepts `notifications/cancelled`.
 - The HTTP server refuses a `Host` with text after a bracketed address, such
   as `[::1].evil.example`.

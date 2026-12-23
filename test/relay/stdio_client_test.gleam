@@ -575,11 +575,11 @@ pub fn unread_notifications_survive_the_child_test() {
   client.close(peer)
 }
 
-pub fn answer_that_names_no_exchange_is_dropped_test() {
+pub fn frames_that_name_no_exchange_are_dropped_test() {
   let assert Ok(peer) =
     client.stdio("python3", [
       "-c",
-      "import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    for i in ['stray', r['id']]:\n        print(json.dumps({'jsonrpc': '2.0', 'id': i, 'result': {'resultType': 'complete', 'content': [{'type': 'text', 'text': i}]}}), flush=True)\n",
+      "import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    for _ in range(300):\n        print(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'}), flush=True)\n    for i in ['stray', r['id']]:\n        print(json.dumps({'jsonrpc': '2.0', 'id': i, 'result': {'resultType': 'complete', 'content': [{'type': 'text', 'text': i}]}}), flush=True)\n",
     ])
     |> client.connect
   assert answer(peer, "first") != "stray"

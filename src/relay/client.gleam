@@ -75,14 +75,13 @@ import gleam/bit_array
 import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode.{type Decoder}
-import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/process
 import gleam/http
 import gleam/http/request
 import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
-import gleam/otp/actor
 import gleam/result
 import gleam/string
 import gleam/time/duration.{type Duration}
@@ -102,6 +101,7 @@ import relay/internal/carrier
 import relay/internal/client_http_owner as http_owner
 import relay/internal/core
 import relay/internal/emit
+import relay/internal/exchanges
 import relay/internal/header_value
 import relay/internal/parameter_header
 import relay/internal/protocol/v2026_07_28 as v2026
@@ -110,7 +110,7 @@ import relay/internal/transport/stdio_client
 import relay/internal/wait
 import relay/internal/wire
 import relay/prompts
-import relay/reducer
+import relay/reducer.{type ExchangeId}
 import relay/resources
 import relay/runtime
 import relay/server.{type Server}
@@ -745,7 +745,8 @@ type Stream {
 type Peer {
   Peer(
     send: fn(Outgoing, Budget) -> Result(Incoming, Error),
-    listen: fn(Outgoing, Budget) -> Result(Stream, Error),
+    /// Opens a stream and returns the first frame about it.
+    listen: fn(Outgoing, Budget) -> Result(#(BitArray, Stream), Error),
     close: fn() -> Nil,
   )
 }
@@ -1138,11 +1139,12 @@ fn http_peer(
         Ok(response) ->
           case response.status {
             200 ->
-              Ok(owned_stream(
+              owned_stream(
                 sse_stream(response.body, budget.max_bytes, budget.correlation),
                 owner,
                 budget.correlation,
-              ))
+              )
+              |> first_event(budget)
             status -> {
               let collected = body.collect(response.body, budget.max_bytes)
               body.close(response.body)
@@ -1195,6 +1197,24 @@ fn owned_failure(error: Error, stopped: Option(http_owner.Failure)) -> Error {
     Cancelled(evidence), Some(http_owner.TimedOut) ->
       Failed(TimedOut(evidence), error.correlation)
     _, _ -> error
+  }
+}
+
+// Waits for the first event of a new stream, and closes it without one.
+fn first_event(
+  stream: Stream,
+  budget: Budget,
+) -> Result(#(BitArray, Stream), Error) {
+  case stream.next(remaining_ms(budget)) {
+    Ok(Some(frame)) -> Ok(#(frame, stream))
+    Ok(None) -> {
+      stream.close()
+      Error(Failed(TimedOut(MaybeSent), budget.correlation))
+    }
+    Error(error) -> {
+      stream.close()
+      Error(error)
+    }
   }
 }
 
@@ -1487,97 +1507,90 @@ fn event_data(event: String) -> Option(BitArray) {
   }
 }
 
-// --- stdio -------------------------------------------------------------------
+// --- stdio and in process ----------------------------------------------------
 
 fn stdio_peer(
   config: Config,
   command: fn() -> #(String, List(String)),
 ) -> Result(Peer, Error) {
-  case
-    stdio_client.connect(
-      fn() {
-        let #(executable, arguments) = command()
-        stdio_client.Command(executable, arguments, config.environment())
-      },
-      ms(config.connect_timeout),
-      config.max_response_bytes,
-    )
-  {
-    Error(Nil) -> Error(setup_error(ConnectFailed))
-    Ok(child) ->
-      Ok(
-        Peer(
-          send: fn(out, budget) {
-            stdio_client.request(
-              child,
-              out.body,
-              out.id,
-              until: budget.opening_deadline,
-              cancellation: budget.cancellation,
-              max_bytes: budget.max_bytes,
-              max_pending: config.max_pending_calls,
-            )
-            |> result.map(fn(frame) { Incoming(200, frame, None) })
-            |> result.map_error(stdio_failure(_, budget.correlation))
-          },
-          listen: fn(out, budget) {
-            stdio_client.subscribe(
-              child,
-              out.body,
-              out.id,
-              until: budget.opening_deadline,
-              cancellation: budget.cancellation,
-              max_bytes: budget.max_bytes,
-            )
-            |> result.map_error(stdio_failure(_, budget.correlation))
-            |> result.map(fn(acknowledgement) {
-              let first = process.new_subject()
-              process.send(first, Some(acknowledgement))
-              owned_connection_stream(
-                budget,
-                next: fn(until) {
-                  case process.receive(first, 0) {
-                    Ok(Some(frame)) -> {
-                      process.send(first, None)
-                      Ok(Some(frame))
-                    }
-                    _ -> {
-                      process.send(first, None)
-                      stdio_client.next_notification(
-                        child,
-                        out.id,
-                        until: until,
-                        cancellation: budget.cancellation,
-                        max_bytes: budget.max_bytes,
-                      )
-                      |> result.map_error(stdio_failure(_, budget.correlation))
-                    }
-                  }
-                },
-                close: fn() { stdio_client.cancel_subscription(child, out.id) },
-              )
-            })
-          },
-          close: fn() { stdio_client.close(child) },
-        ),
-      )
-  }
+  stdio_client.connect(
+    fn() {
+      let #(executable, arguments) = command()
+      stdio_client.Command(executable, arguments, config.environment())
+    },
+    timeout_ms: ms(config.connect_timeout),
+    max_frame_bytes: config.max_response_bytes,
+    max_pending: config.max_pending_calls,
+  )
+  |> result.map(owned_peer(_, fn(out: Outgoing) { out.id }))
+  |> result.replace_error(setup_error(ConnectFailed))
 }
 
-fn stdio_failure(failure: stdio_client.Failure, call: Correlation) -> Error {
-  case failure {
-    stdio_client.NotRunning -> Failed(ConnectionClosed(NotSent), call)
-    stdio_client.StreamEnded -> Failed(ConnectionClosed(Completed), call)
-    stdio_client.Busy(limit) -> Failed(TooManyPendingCalls(limit), call)
-    stdio_client.TimedOut -> Failed(TimedOut(MaybeSent), call)
-    stdio_client.TimedOutUnsent -> Failed(TimedOut(NotSent), call)
-    stdio_client.CancelledUnsent -> Failed(Cancelled(NotSent), call)
-    stdio_client.Exited -> Failed(ConnectionClosed(MaybeSent), call)
-    stdio_client.ClientClosed -> Failed(Cancelled(MaybeSent), call)
-    stdio_client.Cancelled -> Failed(Cancelled(MaybeSent), call)
-    stdio_client.TooLarge(limit) -> Failed(ResponseTooLarge(limit), call)
-    stdio_client.Malformed(detail) -> Failed(MalformedResponse(detail), call)
+// A peer whose exchanges one process of Relay owns. `key` names a new exchange.
+fn owned_peer(
+  owner: exchanges.Owner(key, input),
+  key: fn(Outgoing) -> key,
+) -> Peer {
+  Peer(
+    send: fn(out, budget) {
+      exchanges.call(
+        owner,
+        key(out),
+        out.body,
+        until: budget.opening_deadline,
+        cancellation: budget.cancellation,
+      )
+      |> result.map(fn(frame) { Incoming(200, frame, None) })
+      |> result.map_error(exchange_failure(_, budget.correlation))
+    },
+    listen: fn(out, budget) {
+      let key = key(out)
+      exchanges.listen(
+        owner,
+        key,
+        out.body,
+        until: budget.opening_deadline,
+        cancellation: budget.cancellation,
+      )
+      |> result.map(fn(first) {
+        #(
+          first,
+          owned_connection_stream(
+            budget,
+            next: fn(until) {
+              exchanges.next(
+                owner,
+                key,
+                until: until,
+                cancellation: budget.cancellation,
+              )
+              |> result.map_error(exchange_failure(_, budget.correlation))
+            },
+            close: fn() { exchanges.give_up(owner, key) },
+          ),
+        )
+      })
+      |> result.map_error(exchange_failure(_, budget.correlation))
+    },
+    close: fn() { exchanges.close(owner) },
+  )
+}
+
+fn exchange_failure(failure: exchanges.Failure, call: Correlation) -> Error {
+  let reason = case failure {
+    exchanges.NotRunning -> ConnectionClosed(NotSent)
+    exchanges.Refused ->
+      InvalidArguments("the request exceeds the server's frame limits")
+    exchanges.Busy(limit) -> TooManyPendingCalls(limit)
+    exchanges.TimedOut -> TimedOut(MaybeSent)
+    exchanges.TimedOutUnsent -> TimedOut(NotSent)
+    exchanges.Cancelled | exchanges.ClientClosed -> Cancelled(MaybeSent)
+    exchanges.CancelledUnsent -> Cancelled(NotSent)
+    exchanges.Exited -> ConnectionClosed(MaybeSent)
+    exchanges.StreamEnded -> ConnectionClosed(Completed)
+    exchanges.Malformed(detail) -> MalformedResponse(detail)
   }
+  Failed(reason, call)
 }
 
 // A stream over a connection Relay owns. One `next` has two limits: its own
@@ -1612,209 +1625,70 @@ fn owned_connection_stream(
   )
 }
 
-// --- in process --------------------------------------------------------------
-
-type RouterMessage {
-  Register(route: Route, reply: Subject(Nil))
-  /// The caller is done with an exchange, whether or not it was answered.
-  Release(exchange: Int)
-  CallerDown(process.Down)
-  RouteOutput(runtime.Output)
-  StopRouter
-}
-
-type Route {
-  Route(
-    exchange: Int,
-    outputs: Subject(runtime.Output),
-    caller: Pid,
-    /// Ends the exchange in the runtime; harmless once it was answered.
-    close: fn() -> Nil,
-  )
-}
-
-// Hands each exchange's outputs to its caller, and ends the exchange when
-// the caller releases it or exits.
-fn route(
-  routes: Dict(Int, #(Route, process.Monitor)),
-  message: RouterMessage,
-) -> actor.Next(Dict(Int, #(Route, process.Monitor)), RouterMessage) {
-  let release = fn(exchange) {
-    case dict.get(routes, exchange) {
-      Ok(#(route, monitor)) -> {
-        process.demonitor_process(monitor)
-        route.close()
-      }
-      Error(Nil) -> Nil
-    }
-    dict.delete(routes, exchange)
-  }
-  case message {
-    Register(route, reply) -> {
-      process.send(reply, Nil)
-      let monitor = process.monitor(route.caller)
-      actor.continue(dict.insert(routes, route.exchange, #(route, monitor)))
-    }
-    Release(exchange) -> actor.continue(release(exchange))
-    CallerDown(down) ->
-      dict.values(routes)
-      |> list.find(fn(entry) { entry.1 == down.monitor })
-      |> result.map(fn(entry) { release({ entry.0 }.exchange) })
-      |> result.unwrap(routes)
-      |> actor.continue
-    RouteOutput(output) -> {
-      case dict.get(routes, reducer.exchange_id_to_int(output.exchange)) {
-        Ok(#(route, _)) -> process.send(route.outputs, output)
-        Error(Nil) -> Nil
-      }
-      actor.continue(routes)
-    }
-    StopRouter -> actor.stop()
-  }
-}
-
 fn in_process_peer(
   srv: Server(context),
   context: context,
   max_frame_bytes: Int,
 ) -> Result(Peer, Nil) {
-  use started <- result.try(
-    actor.new_with_initialiser(5000, fn(subject) {
-      actor.initialised(dict.new())
-      |> actor.selecting(
-        process.new_selector()
-        |> process.select(subject)
-        |> process.select_monitors(CallerDown),
-      )
-      |> actor.returning(subject)
-      |> Ok
-    })
-    |> actor.on_message(route)
-    |> actor.start
-    |> result.replace_error(Nil),
-  )
-  let router = started.data
-  // Calls and streams wait here; the router answers for the runtime.
-  let receive = fn(outputs, until, budget: Budget) {
-    wait.for(
-      outputs,
-      from: started.pid,
-      limit: wait.Limit(Some(until), budget.cancellation),
-      sending: fn() { Nil },
-    )
-  }
+  use owner <- result.try(exchanges.start(max_waiting: None))
+  let output = exchanges.input(owner)
   use rt <- result.try(
     runtime.start(
       srv,
-      // The client alone limits a call. It releases the exchange at its
-      // limit and the router does when the caller exits, so the runtime's
-      // own timer must never come first.
+      // The client alone limits a call and tells the runtime when it ends, so
+      // the runtime's own timer must never come first.
       runtime.config()
         |> runtime.with_max_frame_bytes(max_frame_bytes)
         |> runtime.with_invocation_timeout(duration.milliseconds(
           wait.longest_ms,
         )),
-      fn(output) {
-        process.send(router, RouteOutput(output))
+      fn(event) {
+        process.send(output, event)
         Ok(Nil)
       },
     )
     |> result.replace_error(Nil),
   )
-  let open = fn(out: Outgoing, call: Correlation) {
-    let id = reducer.new_exchange_id()
-    let exchange = reducer.exchange_id_to_int(id)
-    let outputs = process.new_subject()
-    let close = fn() { runtime.exchange_closed(rt, id) }
-    let route = Route(exchange, outputs, process.self(), close)
-    let release = fn() { process.send(router, Release(exchange)) }
-    let registered = process.new_subject()
-    use Nil <- result.try(
-      wait.for(
-        registered,
-        from: started.pid,
-        limit: wait.unlimited,
-        sending: fn() { process.send(router, Register(route, registered)) },
-      )
-      |> result.replace_error(Failed(ConnectionClosed(NotSent), call)),
-    )
-    // The correlation travels in the frame's `_meta`, as on stdio, so the
-    // in-process server accepts exactly what a wire server would.
-    case runtime.send_frame(rt, id, context, out.body, None) {
-      Ok(Nil) -> Ok(#(outputs, release))
-      Error(error) -> {
-        release()
-        Error(Failed(
+  let link =
+    exchanges.Link(
+      // The correlation travels in the frame's `_meta`, as on stdio, so the
+      // in-process server accepts exactly what a wire server would.
+      write: fn(exchange, frame) {
+        runtime.send_frame(rt, exchange, context, frame, None)
+        |> result.map_error(fn(error) {
           case error {
             runtime.FrameTooLarge(..) | runtime.FrameTooDeep(..) ->
-              InvalidArguments("the request exceeds the server's frame limits")
-            _ -> ConnectionClosed(NotSent)
-          },
-          call,
-        ))
-      }
-    }
-  }
-  Ok(
-    Peer(
-      send: fn(out, budget) {
-        use #(outputs, release) <- result.try(open(out, budget.correlation))
-        let outcome =
-          await_response(fn() {
-            receive(outputs, budget.opening_deadline, budget)
-          })
-        release()
-        case outcome {
-          Ok(frame) -> Ok(Incoming(200, frame, None))
-          Error(reason) -> Error(Failed(reason, budget.correlation))
-        }
+              exchanges.Refused
+            _ -> exchanges.NotRunning
+          }
+        })
       },
-      listen: fn(out, budget) {
-        let call = budget.correlation
-        use #(outputs, release) <- result.map(open(out, call))
-        owned_connection_stream(
-          budget,
-          next: fn(until) {
-            case receive(outputs, until, budget) {
-              Ok(runtime.OutputWrite(_, bytes)) -> Ok(Some(bytes))
-              Error(wait.Expired) -> Ok(None)
-              Error(wait.Cancelled) -> Error(Failed(Cancelled(MaybeSent), call))
-              Ok(runtime.OutputClose(_))
-              | Error(wait.Stopped)
-              | Error(wait.NotRunning) ->
-                Error(Failed(ConnectionClosed(Completed), call))
-            }
-          },
-          close: release,
-        )
-      },
+      cancel: runtime.exchange_closed(rt, _),
+      // Cancels every invocation without waiting for the handlers: the
+      // runtime stops itself once each has returned or its grace has ended.
       close: fn() {
-        // Cancels every invocation without waiting for the handlers: the
-        // runtime stops itself once each has returned or its grace has ended.
         runtime.close(rt)
         let _ = process.spawn_unlinked(fn() { runtime.stop(rt) })
-        process.send(router, StopRouter)
+        Nil
       },
-    ),
-  )
+      reader: runtime_reader(),
+    )
+  use Nil <- result.map(exchanges.attach(owner, 5000, fn() { Ok(link) }))
+  owned_peer(owner, fn(_) { reducer.new_exchange_id() })
 }
 
-// The response among one in-process call's outputs; progress comes first.
-fn await_response(
-  receive: fn() -> Result(runtime.Output, wait.Ended),
-) -> Result(BitArray, Reason) {
-  case receive() {
-    Ok(runtime.OutputWrite(_, bytes)) ->
-      case v2026.is_response_frame(bytes) {
-        True -> Ok(bytes)
-        False -> await_response(receive)
-      }
-    Ok(runtime.OutputClose(_)) -> Error(ConnectionClosed(MaybeSent))
-    Error(wait.Expired) -> Error(TimedOut(MaybeSent))
-    // The router stops only when the client is closed.
-    Error(wait.Cancelled) | Error(wait.Stopped) | Error(wait.NotRunning) ->
-      Error(Cancelled(MaybeSent))
-  }
+fn runtime_reader() -> exchanges.Reader(ExchangeId, runtime.Output) {
+  exchanges.Reader(fn(output) {
+    let event = case output {
+      runtime.OutputClose(exchange) -> exchanges.Finished(exchange)
+      runtime.OutputWrite(exchange, frame) ->
+        case v2026.is_response_frame(frame) {
+          True -> exchanges.Answer(exchange, frame)
+          False -> exchanges.Notification(exchange, frame)
+        }
+    }
+    #([event], runtime_reader())
+  })
 }
 
 @external(erlang, "relay_ffi", "monotonic_time_ms")
@@ -2967,36 +2841,18 @@ pub fn listen(
       #("notifications", v2026.filter_to_json(subs.filter_of(notifications))),
     ])
   let budget = budget(client, call)
-  use stream <- result.try(client.peer.listen(
+  use #(first, stream) <- result.try(client.peer.listen(
     Outgoing(body, id, "subscriptions/listen", None, Ok([])),
     budget,
   ))
-  let wait = remaining_ms(budget)
-  case stream.next(wait) {
-    Error(error) -> {
-      stream.close()
-      Error(error)
-    }
-    Ok(None) -> {
-      stream.close()
-      Error(Failed(TimedOut(MaybeSent), call))
-    }
-    Ok(Some(frame)) ->
-      case acknowledgement(frame, id, call) {
-        Ok(confirmed) ->
-          case stream.establish() {
-            Ok(Nil) -> Ok(Subscription(stream, id, confirmed, call))
-            Error(error) -> {
-              stream.close()
-              Error(error)
-            }
-          }
-        Error(error) -> {
-          stream.close()
-          Error(error)
-        }
-      }
+  let opened = {
+    use confirmed <- result.try(acknowledgement(first, id, call))
+    use Nil <- result.map(stream.establish())
+    Subscription(stream, id, confirmed, call)
   }
+  use error <- result.map_error(opened)
+  stream.close()
+  error
 }
 
 /// The notifications the server confirmed for this stream.
@@ -3007,7 +2863,8 @@ pub fn listening(subscription: Subscription) -> List(Notification) {
 /// Waits at most `wait` for the next notification; `Ok(None)` means none
 /// arrived within `wait`. Keepalives and other stream traffic that carry no
 /// notification do not end the wait early. The stream stays open after a
-/// wait. A terminal transport or
+/// wait. Over stdio and in process a stream keeps up to 256 unread
+/// notifications; one more ends it with `MalformedResponse`. A terminal transport or
 /// protocol failure closes the stream and releases its request owner.
 pub fn next_notification(
   subscription: Subscription,
