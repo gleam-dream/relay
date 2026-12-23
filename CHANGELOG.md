@@ -78,8 +78,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   or its deadline has passed. A listen that is cancelled while it waits for its turn on
   stdio is never sent.
 - Notifications that arrive late for a closed stdio stream are dropped. They
-  could overflow the buffers and end the connection. Known limit: closing more
-  than 256 old streams a second time can make the client forget a cancelled
+  could overflow the buffers and end the connection. Known limit: closing 256
+  or more old streams a second time can make the client forget a cancelled
   call. If the child still answers that call, the connection ends.
 - A server at its exchange limit still accepts `notifications/cancelled`.
 - A handler mounted with `http.handle` reads `Host` with the parser it uses for
