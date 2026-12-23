@@ -37,6 +37,14 @@ fn local_request(
   body: BitArray,
 ) -> Result(#(Int, List(#(String, String)), BitArray), String)
 
+@external(erlang, "relay_http_ffi", "request_ipv6")
+fn local_ipv6_request(
+  port: Int,
+  method: String,
+  headers: List(#(String, String)),
+  body: BitArray,
+) -> Result(#(Int, List(#(String, String)), BitArray), String)
+
 @external(erlang, "relay_http_ffi", "disconnect_after_first_sse_event")
 fn disconnect_after_first_sse_event(
   port: Int,
@@ -953,6 +961,56 @@ pub fn host_must_be_an_authority_test() {
   status("[::1]:99999") |> should.equal(403)
   status("[localhost]") |> should.equal(403)
   status("localhost:+80") |> should.equal(403)
+}
+
+// Mist cuts the host at its first colon, so the endpoint reads the header.
+pub fn listener_checks_the_whole_host_header_test() {
+  let listener = http.new(empty_server()) |> started
+  let status = host_status(listener, local_request, _)
+  status("localhost") |> should.equal(200)
+  status("127.0.0.1:" <> int.to_string(http.port(listener)))
+  |> should.equal(200)
+  status("LocalHost:1") |> should.equal(200)
+  status("[::1]:8080") |> should.equal(200)
+  status("localhost:80.evil.example") |> should.equal(403)
+  status("localhost:99999") |> should.equal(403)
+  status("localhost:-1") |> should.equal(403)
+  status("[::1].evil.example") |> should.equal(403)
+  status("evil.example") |> should.equal(403)
+  http.stop(listener)
+}
+
+pub fn ipv6_listener_answers_to_its_own_address_test() {
+  let listener = http.new(empty_server()) |> http.with_bind("::1", 0) |> started
+  let own = "[::1]:" <> int.to_string(http.port(listener))
+  host_status(listener, local_ipv6_request, own) |> should.equal(200)
+  http.stop(listener)
+}
+
+pub fn more_than_one_host_header_is_refused_test() {
+  let handler = mounted(http.new(echo_server()))
+  let call =
+    echo_call("x")
+    |> request.set_header("host", "localhost")
+  http.handle(handler, call).status |> should.equal(200)
+  let repeated = request.prepend_header(call, "host", "localhost")
+  http.handle(handler, repeated).status |> should.equal(403)
+}
+
+fn host_status(
+  listener: http.Handler(context),
+  send: fn(Int, String, List(#(String, String)), BitArray) ->
+    Result(#(Int, List(#(String, String)), BitArray), String),
+  host: String,
+) -> Int {
+  let assert Ok(#(status, _, _)) =
+    send(
+      http.port(listener),
+      "post",
+      [#("Host", host), ..headers("server/discover", "application/json")],
+      envelope("server/discover", True, []),
+    )
+  status
 }
 
 fn origin_status(handler: http.Handler(Nil), origin: String) -> Int {

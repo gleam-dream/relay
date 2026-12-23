@@ -1,6 +1,7 @@
 -module(relay_http_ffi).
 -export([
     request/4,
+    request_ipv6/4,
     suspend_stream_writer/1,
     resume_stream_writer/1,
     disconnect_after_first_sse_event/4,
@@ -16,9 +17,16 @@
 %% sets them), reads the response until the server closes the connection or
 %% the body is complete, and decodes a chunked body. Server-sent event
 %% streams use chunked encoding with `connection: close`.
-request(Port, MethodBin, Headers, Body)
+request(Port, MethodBin, Headers, Body) ->
+    request_at({127, 0, 0, 1}, inet, Port, MethodBin, Headers, Body).
+
+%% As request/4, to a listener on `::1`.
+request_ipv6(Port, MethodBin, Headers, Body) ->
+    request_at({0, 0, 0, 0, 0, 0, 0, 1}, inet6, Port, MethodBin, Headers, Body).
+
+request_at(Address, Family, Port, MethodBin, Headers, Body)
         when is_integer(Port), is_binary(MethodBin), is_binary(Body) ->
-    case gen_tcp:connect("127.0.0.1", Port, [binary, {active, false}], 5000) of
+    case gen_tcp:connect(Address, Port, [Family, binary, {active, false}], 5000) of
         {ok, Socket} ->
             Request = request_bytes(Port, MethodBin, Headers, Body, <<"close">>),
             Result = case gen_tcp:send(Socket, Request) of
