@@ -123,15 +123,23 @@ is_json_whitespace(<<C, Rest/binary>>) when C =:= $\s; C =:= $\t; C =:= $\n; C =
     is_json_whitespace(Rest);
 is_json_whitespace(_) -> false.
 
-%% A term from `decode_json_exact` with its numbers as integers and floats.
-exact_to_native({raw_number, Text}) ->
+%% A term from `decode_json_exact` with its numbers as integers and floats:
+%% `{ok, Term}`, or `{error, nil}` when a number such as 1e400 fits no float.
+exact_to_native(Term) ->
+    try
+        {ok, native(Term)}
+    catch
+        error:_ -> {error, nil}
+    end.
+
+native({raw_number, Text}) ->
     {Number, ok, _} = json:decode(Text, ok, #{}),
     Number;
-exact_to_native(Map) when is_map(Map) ->
-    maps:map(fun(_Key, Value) -> exact_to_native(Value) end, Map);
-exact_to_native(List) when is_list(List) ->
-    [exact_to_native(Item) || Item <- List];
-exact_to_native(Other) ->
+native(Map) when is_map(Map) ->
+    maps:map(fun(_Key, Value) -> native(Value) end, Map);
+native(List) when is_list(List) ->
+    [native(Item) || Item <- List];
+native(Other) ->
     Other.
 
 %% A term from `decode_json_exact` as a JSON Blueprint value, its numbers

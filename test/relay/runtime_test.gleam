@@ -684,6 +684,40 @@ pub fn only_a_checked_cancellation_passes_the_exchange_limit_test() {
 
 // --- cancellation, timeouts and crashes --------------------------------------
 
+pub fn number_out_of_range_does_not_stop_the_runtime_test() {
+  let #(rt, outputs) = start_collecting(sample_server(), runtime.config())
+  let frames = [
+    "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"a\",\"x\":1e400}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1e400}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":\"b\",\"params\":{\"x\":[-1e400]}}",
+    "1e400",
+  ]
+  list.each(frames, fn(frame) {
+    let exchange = reducer.new_exchange_id()
+    runtime.send_frame(rt, exchange, "ctx", <<frame:utf8>>, None)
+    |> should.equal(Ok(Nil))
+    let assert Ok(runtime.OutputWrite(written, answer)) =
+      process.receive(outputs, 1000)
+    written |> should.equal(exchange)
+    let assert Ok(text) = bit_array.to_string(answer)
+    string.contains(text, "-32700") |> should.be_true
+    expect_close(outputs, exchange)
+  })
+  runtime.stop(rt)
+}
+
+pub fn number_out_of_range_is_refused_at_the_exchange_limit_test() {
+  let config = runtime.config() |> runtime.with_max_live_exchanges(1)
+  let #(rt, _outputs) = start_collecting(sample_server(), config)
+  let send = fn(frame) {
+    runtime.send_frame(rt, reducer.new_exchange_id(), "ctx", frame, None)
+  }
+  let assert Ok(Nil) = send(slow_frame("busy", 500))
+  send(<<"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"x\":1e400}":utf8>>)
+  |> should.equal(Error(runtime.TooManyLiveExchanges(1, 1)))
+  runtime.stop(rt)
+}
+
 pub fn runtime_cancellation_test() {
   let label = "client-cancel"
   let #(attachment, cancelled) =
