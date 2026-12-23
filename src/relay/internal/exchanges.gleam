@@ -81,6 +81,9 @@ pub type Reader(key, input) {
 }
 
 pub type Event(key) {
+  /// The peer has room for the next request. Only a peer that is sent one call
+  /// at a time says so, once for each request.
+  Taken
   /// The peer did not take the request.
   Rejected(exchange: key, refusal: Refusal)
   /// The last frame of an exchange.
@@ -167,9 +170,13 @@ type State(key, input) {
     /// `None` once it was closed or lost.
     link: Option(Link(key, input)),
     peer: Monitor,
-    /// Oldest first. Only a call in flight holds requests here.
+    /// Oldest first. Only a call in flight, or a peer that has not taken the
+    /// last request, holds requests here.
     waiting: List(Waiting(key)),
     exchanges: Dict(key, Exchange),
+    /// Whether the last request is still on its way to the peer. A peer that
+    /// stops reading so holds one request, however many time out.
+    writing: Bool,
     /// `Some(n)` sends one call at a time while at most `n` requests wait.
     max_waiting: Option(Int),
     self: Subject(Command(key, input)),
@@ -205,6 +212,7 @@ pub fn start(
       peer: process.monitor(link.peer),
       waiting: [],
       exchanges: dict.new(),
+      writing: False,
       max_waiting: max_waiting,
       self: commands,
     )
@@ -396,9 +404,10 @@ fn advance(state: State(key, input)) -> State(key, input) {
   }
 }
 
-// Whether a call in flight holds what comes after it.
+// Whether a call in flight, or the last request itself, holds what comes next.
 fn held(state: State(key, input)) -> Bool {
   use <- bool.guard(state.max_waiting == None, False)
+  use <- bool.guard(state.writing, True)
   dict.values(state.exchanges)
   |> list.any(fn(exchange) {
     case exchange.phase {
@@ -417,7 +426,8 @@ fn send(state: State(key, input), waiting: Waiting(key)) -> State(key, input) {
   case state.link {
     Some(link) if !cancelled && !late -> {
       link.write(request.key, request.frame)
-      put(state, request.key, Exchange(caller, Sent(request.kind, asker), None))
+      State(..state, writing: True)
+      |> put(request.key, Exchange(caller, Sent(request.kind, asker), None))
     }
     link -> {
       drop(waiting, case link, cancelled {
@@ -482,6 +492,7 @@ fn receive(state: State(key, input), event: Event(key)) -> State(key, input) {
       option.map(state.link, fn(link) { link.violated(detail) })
       lose_link(state, Violated(detail))
     }
+    Taken -> State(..state, writing: False) |> advance
     Rejected(key, refusal) -> {
       use exchange <- known(state, key)
       case exchange.phase {

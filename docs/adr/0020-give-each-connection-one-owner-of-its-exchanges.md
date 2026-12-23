@@ -16,6 +16,11 @@ deadlines, and a caller stops only on the owner's answer or exit.
 Where an exchange is in the table says whether its request was sent. A request
 that still waits for its turn ends as not sent, whatever ended it.
 
+On stdio a turn comes when no call is in flight and the pipe has taken the
+request before. A writer process of its own sends to the child. Only that one
+waits when the child does not read, so the process that owns the port still
+passes on what the child sends, and still closes the port.
+
 Three rules follow for a client:
 
 1. Each stream keeps up to 256 unread notifications of its own. One more ends
@@ -61,6 +66,9 @@ again after an overflow loses nothing.
 - A child that hangs is not closed for the caller, and each call waits out its
   own timeout. `client.close` closes the child's pipes but does not kill it.
 - Memory is bounded for each stream, not for each client.
+- A child that stops reading holds one request in the pipe, however many calls
+  time out. Turning off the busy limits of the port would also keep its owner
+  free, but then the bytes of every timed-out call would add up there.
 - Notifications that were unread when the child exited are still delivered,
   before the stream reports its end.
 - On stdio one call is in flight at a time, as before. It holds up the calls and
@@ -78,6 +86,10 @@ again after an overflow loses nothing.
   `stream_past_its_bound_ends_alone_test` cover both sides of the bound.
 - `frames_that_name_no_exchange_are_dropped_test` sends a stray answer and 300
   notifications without a stream before each answer.
+- `full_pipe_does_not_hold_what_the_child_sends_test`,
+  `request_behind_a_full_pipe_is_not_sent_test` and
+  `close_leaves_no_process_behind_a_full_pipe_test` use a child that stops
+  reading.
 - `timed_out_call_ends_only_itself_test` and
   `timed_out_listen_ends_only_itself_test` see the child read the cancellation
   and answer the next call.

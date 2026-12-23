@@ -35,7 +35,8 @@
     set_send_timeout/2,
     decode_base64_strict/1,
     start_stdio_client_port/4,
-    send_stdio_client_command/2,
+    send_stdio_client_request/2,
+    send_stdio_client_notification/2,
     close_stdio_client_port/1,
     json_depth_within/2,
     signal_cancelled/2,
@@ -506,7 +507,12 @@ start_stdio_client_port(CmdBin, ArgsList, Added, GleamSubject) ->
                     Port ->
                         Parent ! {port_ready, OpenRef, {ok, self()}},
                         ParentMon = erlang:monitor(process, Parent),
-                        client_port_loop(Port, GleamSubject, ParentMon)
+                        Loop = self(),
+                        Writer = spawn(fun() ->
+                            LoopMon = erlang:monitor(process, Loop),
+                            client_port_writer(Port, GleamSubject, LoopMon)
+                        end),
+                        client_port_loop(Port, GleamSubject, ParentMon, Writer)
                 catch
                     Class:OpenReason ->
                         Parent ! {port_ready, OpenRef,
@@ -550,17 +556,19 @@ resolve_stdio_executable(Cmd) ->
             end
     end.
 
-client_port_loop(Port, GleamSubject, ParentMon) ->
+%% Never waits for the child: only the writer does. So it passes on what the
+%% child sends, and closes the port, while the child reads nothing.
+client_port_loop(Port, GleamSubject, ParentMon, Writer) ->
     receive
         {Port, {data, Data}} ->
-            gleam@erlang@process:send(GleamSubject, Data),
-            client_port_loop(Port, GleamSubject, ParentMon);
+            gleam@erlang@process:send(GleamSubject, {output, Data}),
+            client_port_loop(Port, GleamSubject, ParentMon, Writer);
         %% The owner monitors this process, so its exit reports the child's.
         {Port, {exit_status, _}} ->
             ok;
-        {command, Bytes} ->
-            Port ! {self(), {command, Bytes}},
-            client_port_loop(Port, GleamSubject, ParentMon);
+        {Kind, Bytes} when Kind =:= request; Kind =:= notification ->
+            Writer ! {Kind, Bytes},
+            client_port_loop(Port, GleamSubject, ParentMon, Writer);
         {'DOWN', ParentMon, process, _, _} ->
             try erlang:port_close(Port) catch _:_ -> ok end,
             ok;
@@ -569,8 +577,37 @@ client_port_loop(Port, GleamSubject, ParentMon) ->
             ok
     end.
 
-send_stdio_client_command(Pid, Bytes) ->
-    Pid ! {command, Bytes},
+%% A command to a port whose child does not read suspends its caller, until
+%% the child reads or the port closes. The empty command waits until the pipe
+%% has taken the request before it.
+client_port_writer(Port, GleamSubject, LoopMon) ->
+    receive
+        {'DOWN', LoopMon, process, _, _} ->
+            ok;
+        {Kind, Bytes} ->
+            try
+                erlang:port_command(Port, Bytes),
+                case Kind of
+                    request ->
+                        erlang:port_command(Port, <<>>),
+                        gleam@erlang@process:send(GleamSubject, taken);
+                    notification ->
+                        ok
+                end
+            of
+                _ -> client_port_writer(Port, GleamSubject, LoopMon)
+            catch
+                %% The port is closed.
+                error:badarg -> ok
+            end
+    end.
+
+send_stdio_client_request(Pid, Bytes) ->
+    Pid ! {request, Bytes},
+    nil.
+
+send_stdio_client_notification(Pid, Bytes) ->
+    Pid ! {notification, Bytes},
     nil.
 
 close_stdio_client_port(Pid) ->

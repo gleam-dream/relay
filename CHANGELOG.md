@@ -97,6 +97,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   wait for its timeout and then close the child.
 - A `next_notification` that ran out during a stdio call no longer takes a later
   notification with it, and it returns on time.
+- A stdio child that stops reading no longer holds up what it sends itself. The
+  request behind a full pipe is not sent, and reports `NotSent` when its time runs
+  out. Before, each such request was queued in memory, and `client.close` left a
+  process behind until the child read again.
 - In-process calls no longer leave a message in the mailbox of their caller.
 - An in-process call or listen keeps its deadline while a
   `server.with_tool_access` callback is slow. It used to wait for the callback.

@@ -20,7 +20,14 @@ import relay/internal/stdio_frames.{
 }
 
 pub type Client =
-  exchanges.Owner(String, BitArray)
+  exchanges.Owner(String, FromChild)
+
+/// What the processes at the port tell the owner. `relay_ffi` builds these.
+pub type FromChild {
+  Output(BitArray)
+  /// The pipe has taken the last request.
+  Taken
+}
 
 /// What to launch: the executable, its arguments, and the variables added
 /// to the child's allow-listed environment.
@@ -37,11 +44,14 @@ fn start_port(
   executable: String,
   args: List(String),
   environment: List(#(String, String)),
-  output: Subject(BitArray),
+  output: Subject(FromChild),
 ) -> Result(Pid, String)
 
-@external(erlang, "relay_ffi", "send_stdio_client_command")
-fn send_command(port: Pid, bytes: BitArray) -> Nil
+@external(erlang, "relay_ffi", "send_stdio_client_request")
+fn send_request(port: Pid, bytes: BitArray) -> Nil
+
+@external(erlang, "relay_ffi", "send_stdio_client_notification")
+fn send_notification(port: Pid, bytes: BitArray) -> Nil
 
 @external(erlang, "relay_ffi", "close_stdio_client_port")
 fn close_port_owner(port: Pid) -> Nil
@@ -76,21 +86,22 @@ fn link(
   port: Pid,
   max_frame_bytes: Int,
   rejected: fn(String) -> Nil,
-) -> Link(String, BitArray) {
+) -> Link(String, FromChild) {
   exchanges.Link(
     peer: port,
     write: fn(_, frame) {
-      send_command(port, bit_array.append(frame, <<"\n">>))
+      send_request(port, bit_array.append(frame, <<"\n">>))
     },
-    cancel: fn(id) { send_command(port, cancellation_frame(id)) },
+    cancel: fn(id) { send_notification(port, cancellation_frame(id)) },
     close: fn() { close_port_owner(port) },
     violated: rejected,
     reader: reader(new_framer(max_frame_bytes)),
   )
 }
 
-fn reader(framer: Framer) -> Reader(String, BitArray) {
-  exchanges.Reader(fn(chunk) {
+fn reader(framer: Framer) -> Reader(String, FromChild) {
+  exchanges.Reader(fn(sent) {
+    use chunk <- output(sent, framer)
     let #(framer, found) = feed_framer(framer, chunk)
     let events =
       list.filter_map(found, fn(found) {
@@ -104,6 +115,17 @@ fn reader(framer: Framer) -> Reader(String, BitArray) {
       })
     #(events, reader(framer))
   })
+}
+
+fn output(
+  sent: FromChild,
+  framer: Framer,
+  then: fn(BitArray) -> #(List(Event(String)), Reader(String, FromChild)),
+) -> #(List(Event(String)), Reader(String, FromChild)) {
+  case sent {
+    Output(chunk) -> then(chunk)
+    Taken -> #([exchanges.Taken], reader(framer))
+  }
 }
 
 fn cancellation_frame(id: String) -> BitArray {
