@@ -5,6 +5,12 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ## Unreleased
 
+### Added
+
+- `tool.with_parameter_header(at: ["region"], header: "Region")` mirrors one
+  argument in an `Mcp-Param-*` header. Before, this took a whole input schema
+  written by hand.
+
 ### Changed
 
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
