@@ -670,3 +670,30 @@ pub fn pending_limit_counts_calls_test() {
   assert list.count(done, fn(ok) { ok }) == 2
   client.close(peer)
 }
+
+pub fn waiting_call_goes_on_when_the_one_before_it_times_out_test() {
+  let peer = connect()
+  let ended = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      client.with_deadline(peer, deadline.after(duration.milliseconds(500)))
+      |> client.call(scripted("keep"), 0)
+      |> reason_support.of
+      |> process.send(ended, _)
+    })
+  process.sleep(100)
+  assert answer(peer, "cancels") == "1"
+  let assert Ok(Error(client.TimedOut(client.MaybeSent))) =
+    process.receive(ended, 1000)
+  client.close(peer)
+}
+
+pub fn expired_request_is_never_written_test() {
+  let peer = connect()
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+    |> client.call(scripted("mutate"), 0)
+    |> reason_support.of
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
