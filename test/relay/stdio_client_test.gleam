@@ -688,12 +688,21 @@ pub fn waiting_call_goes_on_when_the_one_before_it_times_out_test() {
   client.close(peer)
 }
 
-pub fn expired_request_is_never_written_test() {
+pub fn work_that_already_ended_is_never_written_test() {
   let peer = connect()
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
-    |> client.call(scripted("mutate"), 0)
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, scripted("mutate"), 0) |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, scripted("mutate"), 0) |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, [subscriptions.ToolsListChanged])
     |> reason_support.of
   assert answer(peer, "count") == "0"
+  assert answer(peer, "cancels") == "0"
   client.close(peer)
 }

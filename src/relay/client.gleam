@@ -316,7 +316,7 @@ pub fn stdio(executable: String, arguments: List(String)) -> Config {
 /// call copies the tool it runs into its worker, never the whole server.
 ///
 /// At most 100 calls and listen streams may be open at once; one more fails
-/// with `ConnectionClosed(NotSent)`. `with_max_response_bytes` limits the
+/// with `TooManyPendingCalls(100)`. `with_max_response_bytes` limits the
 /// size of a request here, and nothing limits a response. A call or a stream
 /// whose caller exits is cancelled.
 pub fn in_process(server: Server(context), context: context) -> Config {
@@ -941,6 +941,17 @@ fn budget(client: Client, call: Correlation) -> Budget {
     correlation: call,
     max_bytes: client.config.max_response_bytes,
   )
+}
+
+// Work whose caller gave it up, or whose time ran out, starts on no transport.
+fn still_wanted(budget: Budget) -> Result(Nil, Error) {
+  let limit = wait.Limit(Some(budget.opening_deadline), budget.cancellation)
+  case wait.ended(limit) {
+    None -> Ok(Nil)
+    Some(wait.Cancelled) ->
+      Error(Failed(Cancelled(NotSent), budget.correlation))
+    Some(_) -> Error(Failed(TimedOut(NotSent), budget.correlation))
+  }
 }
 
 fn remaining_ms(budget: Budget) -> Int {
@@ -1659,7 +1670,9 @@ fn in_process_peer(
           case error {
             runtime.FrameTooLarge(..) | runtime.FrameTooDeep(..) ->
               exchanges.Refused
-            _ -> exchanges.NotRunning
+            runtime.TooManyLiveExchanges(limit: limit, ..) ->
+              exchanges.Busy(limit)
+            runtime.RuntimeStopped -> exchanges.NotRunning
           }
         })
       },
@@ -1783,12 +1796,15 @@ fn request_mirroring(
   use Nil <- result.try(check_idempotency_key(client, call))
   let id = new_id()
   let started = monotonic_ms()
-  let outcome =
+  let budget = budget(client, call)
+  let outcome = {
+    use Nil <- result.try(still_wanted(budget))
     client.peer.send(
       Outgoing(envelope(client, id, method, params), id, method, name, mirrored),
-      budget(client, call),
+      budget,
     )
     |> result.try(interpret(_, id, call))
+  }
   let call_outcome = case outcome {
     Error(_) -> telemetry.CallFailed
     Ok(response) ->
@@ -2841,6 +2857,7 @@ pub fn listen(
       #("notifications", v2026.filter_to_json(subs.filter_of(notifications))),
     ])
   let budget = budget(client, call)
+  use Nil <- result.try(still_wanted(budget))
   use #(first, stream) <- result.try(client.peer.listen(
     Outgoing(body, id, "subscriptions/listen", None, Ok([])),
     budget,

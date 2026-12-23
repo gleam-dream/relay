@@ -29,7 +29,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 - An in-process call is cancelled when its caller exits, as on stdio. A listen
   stream is cancelled when the process that opened it exits, on stdio and in
-  process, even if another process reads it.
+  process.
 - `next_notification` on a stream of an exited stdio child fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
   the application closed reports the same; it used to say `NotSent`.
@@ -75,9 +75,13 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   crash the caller in process.
 - An in-process call is limited only by the client's timeout and deadline. It
   used to fail after 30 seconds with an internal error, whatever the timeout.
-- A stdio or in-process listen stream ends when its view is cancelled or its
-  deadline passes. A listen that is cancelled while it waits for its turn on
-  stdio is never sent.
+- A call or listen whose view was already cancelled, or whose deadline had
+  passed, starts nothing on any transport and reports `NotSent`. In process it
+  used to start the handler.
+- An in-process call beyond 100 open calls and streams fails with
+  `TooManyPendingCalls(100)`. It used to say `ConnectionClosed(NotSent)`.
+- Reading a stdio or in-process listen stream ends it when its view is cancelled
+  or its deadline has passed.
 - Notifications that arrive late for a closed stdio stream are dropped. They
   could overflow the buffers and end the connection.
 - A stdio listen that the server refuses reports the server's error. It used to
@@ -88,5 +92,6 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Reading an in-process stream after `close_subscription` fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`.
 - A server at its exchange limit still accepts `notifications/cancelled`.
-- The HTTP server refuses a `Host` with text after a bracketed address, such
-  as `[::1].evil.example`.
+- The HTTP server reads `Host` with the parser it uses for `Origin`. It refuses
+  text after a bracketed address, such as `[::1].evil.example`, a port outside 0
+  to 65535, and an IPv6 address without brackets.

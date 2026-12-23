@@ -1,4 +1,5 @@
-//// `Origin` allow-list matching for the HTTP endpoint. An origin is the
+//// `Origin` allow-list matching for the HTTP endpoint, and the one parser of
+//// `host[:port]`. An origin is the
 //// triple of scheme, host and effective port (RFC 6454): a missing port
 //// stands for the scheme's default, so `http://localhost` admits
 //// `http://localhost:80` but not `http://localhost:3000`.
@@ -41,13 +42,7 @@ pub fn listener_origins(host: String, tls: Bool, port: Int) -> List(String) {
   hosts
   |> list.unique
   |> list.map(fn(host) {
-    let host = case
-      string.contains(host, ":") && !string.starts_with(host, "[")
-    {
-      True -> "[" <> host <> "]"
-      False -> host
-    }
-    scheme <> host <> ":" <> int.to_string(port)
+    scheme <> bracketed(host) <> ":" <> int.to_string(port)
   })
 }
 
@@ -65,15 +60,11 @@ pub fn allowed(origin: String, allowed: List(String)) -> Bool {
 
 fn parts(origin: String) -> Option(#(String, String, Option(Int))) {
   case string.split(origin, on: "://") {
-    [scheme, authority] if scheme != "" && authority != "" ->
-      case string.split(authority, on: "/") {
-        [authority] ->
-          case authority_port(authority), authority_host(authority) {
-            Ok(port), Ok(host) ->
-              Some(#(scheme, host, option.or(port, default_port(scheme))))
-            _, _ -> None
-          }
-        _ -> None
+    [scheme, rest] if scheme != "" && rest != "" ->
+      case string.contains(rest, "/"), authority(rest) {
+        False, Ok(#(host, port)) ->
+          Some(#(scheme, host, option.or(port, default_port(scheme))))
+        _, _ -> None
       }
     _ -> None
   }
@@ -87,30 +78,42 @@ fn default_port(scheme: String) -> Option(Int) {
   }
 }
 
-// The explicit port of an authority, `None` when it names none, or an error
-// when the text after the host is not a port.
-fn authority_port(authority: String) -> Result(Option(Int), Nil) {
-  let rest = case string.starts_with(authority, "[") {
-    True ->
-      case string.split_once(authority, on: "]") {
-        Ok(#(_, rest)) -> Ok(rest)
-        Error(Nil) -> Error(Nil)
-      }
-    False ->
-      case string.split_once(authority, on: ":") {
-        Ok(#(_, port)) -> Ok(":" <> port)
-        Error(Nil) -> Ok("")
-      }
-  }
-  use rest <- result.try(rest)
-  case rest {
-    "" -> Ok(None)
-    ":" <> port ->
-      case ascii_digits(port), int.parse(port) {
-        True, Ok(port) if port <= 65_535 -> Ok(Some(port))
+/// The host, without brackets, and the explicit port of `host[:port]`. A
+/// bracketed host must be an IPv6 address, and only a port may follow it.
+pub fn authority(text: String) -> Result(#(String, Option(Int)), Nil) {
+  case text {
+    "[" <> rest -> {
+      use #(host, rest) <- result.try(string.split_once(rest, on: "]"))
+      case valid_ipv6(host), rest {
+        True, "" -> Ok(#(host, None))
+        True, ":" <> port -> port_number(port) |> result.map(pair(host, _))
         _, _ -> Error(Nil)
       }
-    _ -> Error(Nil)
+    }
+    _ ->
+      case string.split_once(text, on: ":") {
+        Ok(#(host, port)) -> port_number(port) |> result.map(pair(host, _))
+        Error(Nil) -> Ok(#(text, None))
+      }
+  }
+}
+
+/// A host as it is written in an authority: an IPv6 address in brackets.
+pub fn bracketed(host: String) -> String {
+  case valid_ipv6(host) {
+    True -> "[" <> host <> "]"
+    False -> host
+  }
+}
+
+fn pair(host: String, port: Int) -> #(String, Option(Int)) {
+  #(host, Some(port))
+}
+
+fn port_number(text: String) -> Result(Int, Nil) {
+  case ascii_digits(text), int.parse(text) {
+    True, Ok(port) if port <= 65_535 -> Ok(port)
+    _, _ -> Error(Nil)
   }
 }
 
@@ -120,24 +123,4 @@ fn ascii_digits(text: String) -> Bool {
   && list.all(string.to_graphemes(text), fn(char) {
     string.contains("0123456789", char)
   })
-}
-
-// The host of an authority. A bracketed host must be an IPv6 address.
-fn authority_host(authority: String) -> Result(String, Nil) {
-  case string.starts_with(authority, "[") {
-    True ->
-      case string.split_once(string.drop_start(authority, 1), on: "]") {
-        Ok(#(host, _)) ->
-          case valid_ipv6(host) {
-            True -> Ok(host)
-            False -> Error(Nil)
-          }
-        Error(Nil) -> Error(Nil)
-      }
-    False ->
-      case string.split_once(authority, on: ":") {
-        Ok(#(host, _)) -> Ok(host)
-        Error(Nil) -> Ok(authority)
-      }
-  }
 }
