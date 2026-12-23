@@ -8,8 +8,11 @@ import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
 import gleam/time/duration
+import http_gun
 import http_gun/cancellation
+import http_gun/config as gun_config
 import http_gun/deadline
+import http_gun/destination
 import json/blueprint/codec.{type Codec}
 import json/blueprint/number
 import json/blueprint/value
@@ -1334,6 +1337,60 @@ pub fn configured_large_structured_response_uses_client_parser_bound_test() {
   let assert 10_486_000 = string.byte_size(actual)
   client.close(peer)
   http.stop(handler)
+}
+
+/// Nothing is sent, so the failure must not blame the response.
+pub fn request_over_the_http_limits_is_not_sent_test() {
+  let definition = tool.define("size", named_input(), codec.int())
+  let assert Ok(listener) =
+    server.new([
+      tool.handle(definition, fn(name) { Ok(string.byte_size(name)) }),
+    ])
+    |> http.new
+    |> http.with_max_body_bytes(4_000_000)
+    |> http.start
+  let assert Ok(config) = client.http(url_of(listener))
+  let large = string.repeat("x", 1_048_576)
+
+  let assert Ok(peer) = client.connect(config)
+  let assert Error(refused) = client.call(peer, definition, large)
+  let assert client.InvalidArguments(detail) = client.reason(refused)
+  assert string.contains(detail, "1048576") as detail
+  assert client.evidence(refused) == client.NotSent
+  client.close(peer)
+
+  // The caller's own HTTP Gun client raises the limit.
+  let assert Ok(gun) =
+    gun_config.default()
+    |> gun_config.with_destination(
+      destination.default() |> destination.allow_loopback,
+    )
+    |> gun_config.with_max_request_body_bytes(4_000_000)
+    |> http_gun.start
+  let assert Ok(peer) = config |> client.with_http_client(gun) |> client.connect
+  let assert Ok(client.Succeeded(1_048_576, _)) =
+    client.call(peer, definition, large)
+  client.close(peer)
+  http_gun.stop(gun)
+  http.stop(listener)
+}
+
+pub fn headers_over_the_http_limits_are_not_sent_test() {
+  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let refusal = fn(headers) {
+    let assert Ok(peer) =
+      config |> client.with_headers(fn() { headers }) |> client.connect
+    let refused = client.discover(peer) |> reason_support.of
+    client.close(peer)
+    refused
+  }
+  let assert Error(client.InvalidConfig(client.Headers)) =
+    refusal([#("x-large", string.repeat("x", 20_000))])
+  let assert Error(client.InvalidConfig(client.Headers)) =
+    refusal(
+      list.repeat("x", 200)
+      |> list.index_map(fn(value, at) { #("x-" <> int.to_string(at), value) }),
+    )
 }
 
 // --- input rounds ------------------------------------------------------------
