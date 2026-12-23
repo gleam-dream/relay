@@ -32,7 +32,9 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   process.
 - `next_notification` on a stream of an exited stdio child fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
-  the application closed reports the same; it used to say `NotSent`.
+  the application closed reports the same; it used to say `NotSent`. Known limit:
+  a stdio read that waits while the stream or the client is closed still says
+  `Cancelled(MaybeSent)`.
 
 ### Fixed
 
@@ -76,10 +78,12 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   or its deadline has passed. A listen that is cancelled while it waits for its turn on
   stdio is never sent.
 - Notifications that arrive late for a closed stdio stream are dropped. They
-  could overflow the buffers and end the connection.
+  could overflow the buffers and end the connection. Known limit: closing more
+  than 256 old streams a second time can make the client forget a cancelled
+  call. If the child still answers that call, the connection ends.
 - A server at its exchange limit still accepts `notifications/cancelled`.
 - A handler mounted with `http.handle` reads `Host` with the parser it uses for
   `Origin`. It refuses text after a bracketed address, such as
-  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port outside 0
-  to 65535, and an IPv6 address without brackets. A listener started with
+  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port of
+  more than five digits or above 65535, and an IPv6 address without brackets. A listener started with
   `http.start` still checks only the part of `Host` before its first colon.
