@@ -2,9 +2,11 @@
 //// request that waited too long is never written, and a listener does not
 //// hold other callers.
 
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/list
 import gleam/option.{None}
+import gleam/result
 import gleam/time/duration
 import http_gun/cancellation
 import http_gun/deadline
@@ -17,6 +19,10 @@ import relay/tool
 
 @external(erlang, "relay_ffi", "monotonic_time_ms")
 fn monotonic_ms() -> Int
+
+// The live heap of the child owner, the one process a connection links.
+@external(erlang, "relay_copy_ffi", "linked_heap_bytes")
+fn linked_heap_bytes() -> Int
 
 fn milliseconds() -> Codec(Int) {
   use value <- codec.field("ms", codec.int(), get: fn(value) { value })
@@ -54,6 +60,20 @@ fn hold_the_child(peer: client.Client) -> process.Subject(Bool) {
     })
   process.sleep(200)
   held
+}
+
+pub fn requests_after_close_fail_at_once_as_not_sent_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.with_timeout(duration.seconds(4))
+    |> client.connect
+  client.close(peer)
+  let started = monotonic_ms()
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.call(peer, scripted("count"), 0) |> reason_support.of
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
+  assert monotonic_ms() - started < 2000
 }
 
 pub fn late_response_after_cancellation_is_dropped_test() {
@@ -184,6 +204,270 @@ pub fn request_that_times_out_during_a_notification_wait_is_cancelled_test() {
   client.close(peer)
 }
 
+pub fn listen_ends_when_its_view_is_cancelled_test() {
+  let peer = connect()
+  use token <- cancellation.with_token
+  let assert Ok(subscription) =
+    client.with_cancellation(peer, token)
+    |> client.listen([subscriptions.ToolsListChanged])
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      cancellation.cancel(token)
+    })
+  let started = monotonic_ms()
+  let assert Error(client.Cancelled(client.MaybeSent)) =
+    client.next_notification(subscription, duration.seconds(3))
+    |> reason_support.of
+  assert monotonic_ms() - started < 1500
+  // The child was told at once and serves other calls.
+  assert answer(peer, "cancels") == "1"
+  assert monotonic_ms() - started < 1500
+  client.close(peer)
+}
+
+pub fn listen_ends_at_its_view_deadline_test() {
+  let peer = connect()
+  // The child is up once it answers, so its start costs the view no time.
+  assert answer(peer, "cancels") == "0"
+  let assert Ok(subscription) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(1000)))
+    |> client.listen([subscriptions.ToolsListChanged])
+  let started = monotonic_ms()
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.next_notification(subscription, duration.seconds(3))
+    |> reason_support.of
+  assert monotonic_ms() - started < 1500
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn listen_cancelled_before_its_acknowledgement_ends_test() {
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "while IFS= read -r line; do :; done"])
+    |> client.with_timeout(duration.seconds(3))
+    |> client.connect
+  use token <- cancellation.with_token
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      cancellation.cancel(token)
+    })
+  let started = monotonic_ms()
+  let assert Error(client.Cancelled(client.MaybeSent)) =
+    client.with_cancellation(peer, token)
+    |> client.listen([subscriptions.ToolsListChanged])
+    |> reason_support.of
+  assert monotonic_ms() - started < 1500
+  client.close(peer)
+}
+
+pub fn late_notifications_for_a_closed_subscription_are_dropped_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/late-notifications-peer.py"])
+    |> client.with_timeout(duration.seconds(5))
+    |> client.connect
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  // The peer sends 300 more notifications for it, more than the client
+  // buffers, before it answers the next call.
+  client.close_subscription(subscription)
+  assert answer(peer, "first") == "answered"
+  assert answer(peer, "second") == "answered"
+  client.close(peer)
+}
+
+pub fn closed_streams_leave_nothing_behind_test() {
+  let before = linked_heap_bytes()
+  let peer = connect()
+  let open_and_close = fn(times) {
+    list.repeat(Nil, times)
+    |> list.each(fn(_) {
+      let assert Ok(subscription) =
+        client.listen(peer, [subscriptions.ToolsListChanged])
+      client.close_subscription(subscription)
+    })
+    // The child has read every cancellation once it answers.
+    let _ = answer(peer, "cancels")
+    linked_heap_bytes() - before
+  }
+  let few = open_and_close(300)
+  let many = open_and_close(3000)
+  assert many - few < 32_768
+  client.close(peer)
+}
+
+pub fn stream_of_an_exited_child_is_closed_test() {
+  let peer = connect()
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+    client.call(peer, scripted("exit"), 0) |> reason_support.of
+  assert next_reason(subscription) == client.ConnectionClosed(client.Completed)
+  client.close(peer)
+}
+
+// The server received and acknowledged the listen, however its stream ended.
+pub fn stream_that_ended_was_completed_test() {
+  let peer = connect()
+  let open = fn() {
+    let assert Ok(subscription) =
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    subscription
+  }
+  let closed = open()
+  client.close_subscription(closed)
+  assert next_reason(closed) == client.ConnectionClosed(client.Completed)
+
+  // The child exits during the wait.
+  let waiting = open()
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      client.call(peer, scripted("exit"), 0)
+    })
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(waiting, duration.seconds(4)) |> reason_support.of
+  client.close(peer)
+
+  let peer = connect()
+  let assert Ok(left_open) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close(peer)
+  assert next_reason(left_open) == client.ConnectionClosed(client.Completed)
+}
+
+fn next_reason(subscription: client.Subscription) -> client.Reason {
+  let assert Error(reason) =
+    client.next_notification(subscription, duration.milliseconds(200))
+    |> reason_support.of
+  reason
+}
+
+pub fn stream_whose_caller_exits_is_cancelled_test() {
+  let peer = connect()
+  let assert Ok(kept) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let opened = process.new_subject()
+  process.spawn_unlinked(fn() {
+    let outcome = client.listen(peer, [subscriptions.ToolsListChanged])
+    process.send(opened, result.is_ok(outcome))
+  })
+  let assert Ok(True) = process.receive(opened, 4000)
+  assert eventually_cancelled(peer, 100) == "1"
+  // Only the stream of the exited caller ended.
+  let assert Ok(None) =
+    client.next_notification(kept, duration.milliseconds(100))
+  client.close(peer)
+}
+
+pub fn listen_whose_caller_exits_before_its_acknowledgement_is_cancelled_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
+    |> client.connect
+  let listener =
+    process.spawn_unlinked(fn() {
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    })
+  process.sleep(200)
+  process.kill(listener)
+  assert eventually_cancelled(peer, 100) == "1"
+  client.close(peer)
+}
+
+// How many cancellations the child read, once there is one.
+fn eventually_cancelled(peer: client.Client, tries: Int) -> String {
+  case answer(peer, "cancels") {
+    "0" if tries > 0 -> {
+      process.sleep(20)
+      eventually_cancelled(peer, tries - 1)
+    }
+    found -> found
+  }
+}
+
+fn cancel_a_call(peer: client.Client, name: String, after: Int) -> Nil {
+  use token <- cancellation.with_token
+  let _ =
+    process.spawn(fn() {
+      process.sleep(after)
+      cancellation.cancel(token)
+    })
+  let assert Error(client.Cancelled(_)) =
+    client.with_cancellation(peer, token)
+    |> client.call(scripted(name), 0)
+    |> reason_support.of
+  Nil
+}
+
+pub fn closed_streams_do_not_displace_a_cancelled_call_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    |> client.connect
+  cancel_a_call(peer, "keep", 200)
+  list.repeat(Nil, 257)
+  |> list.each(fn(_) {
+    let assert Ok(subscription) =
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    client.close_subscription(subscription)
+    client.close_subscription(subscription)
+  })
+  assert answer(peer, "flush") == "flushed"
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+// 257 cancellations take several seconds; gleeunit stops a plain test after 5.
+pub fn answered_calls_do_not_displace_a_cancelled_call_test_() {
+  #(atom.create("timeout"), 60, fn() {
+    let peer = connect()
+    cancel_a_call(peer, "keep", 200)
+    list.repeat(Nil, 257) |> list.each(fn(_) { cancel_a_call(peer, "late", 5) })
+    assert answer(peer, "flush") == "flushed"
+    assert answer(peer, "count") == "0"
+    client.close(peer)
+  })
+}
+
+pub fn listen_cancelled_while_waiting_is_never_written_test() {
+  let peer = connect()
+  let held = hold_the_child(peer)
+  use token <- cancellation.with_token
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      cancellation.cancel(token)
+    })
+  let assert Error(client.Cancelled(_)) =
+    client.with_cancellation(peer, token)
+    |> client.listen([subscriptions.ToolsListChanged])
+    |> reason_support.of
+  let assert Ok(True) = process.receive(held, 5000)
+  // Neither the request nor a cancellation of it reached the child.
+  assert answer(peer, "cancels") == "0"
+  client.close(peer)
+}
+
+pub fn closing_a_subscription_does_not_wait_for_a_call_in_flight_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/late-notifications-peer.py"])
+    |> client.with_timeout(duration.seconds(2))
+    |> client.connect
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  let called = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      process.send(called, client.call(peer, scripted("after-cancellation"), 0))
+    })
+  process.sleep(200)
+  // The peer answers the call once it read the cancellation, after sending
+  // more late notifications than the client buffers.
+  client.close_subscription(subscription)
+  let assert Ok(Ok(client.Succeeded(_, _))) = process.receive(called, 4000)
+  assert answer(peer, "next") == "answered"
+  client.close(peer)
+}
+
 pub fn cancelled_queued_requests_are_never_written_however_many_test() {
   let assert Ok(peer) =
     client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
@@ -217,5 +501,47 @@ pub fn cancelled_queued_requests_are_never_written_however_many_test() {
   })
   let assert Ok(True) = process.receive(held, 5000)
   assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+pub fn timed_out_call_ends_only_itself_test() {
+  let peer = connect()
+  assert answer(peer, "count") == "0"
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.call(scripted("late"), 0)
+    |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn timed_out_listen_ends_only_itself_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
+    |> client.connect
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+    |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn work_that_already_ended_is_never_written_test() {
+  let peer = connect()
+  let expired =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, scripted("mutate"), 0) |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, scripted("mutate"), 0) |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, [subscriptions.ToolsListChanged])
+    |> reason_support.of
+  assert answer(peer, "count") == "0"
+  assert answer(peer, "cancels") == "0"
   client.close(peer)
 }

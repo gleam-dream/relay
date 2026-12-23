@@ -83,6 +83,16 @@ fn slow_tool() -> tool.Tool(String) {
   })
 }
 
+/// A handler that runs until it is cancelled, so it holds its place at the
+/// exchange limit for as long as a test needs it.
+fn held_tool() -> tool.Tool(String) {
+  tool.define("held", codec.success(Nil), codec.success(Nil))
+  |> tool.handle_call(fn(call, _input) {
+    process.selector_receive_forever(tool.cancelled(call))
+    Ok(tool.complete(Nil))
+  })
+}
+
 fn fail_tool() -> tool.Tool(String) {
   tool.define("fail", property("name", codec.string()), greeting())
   |> tool.handle(fn(_user: String) -> Result(String, String) {
@@ -622,7 +632,101 @@ pub fn too_many_live_exchanges_is_rejected_test() {
   let assert Ok(Nil) = sinal.detach(attachment)
 }
 
+pub fn cancellation_is_admitted_at_the_exchange_limit_test() {
+  let probe = process.new_subject()
+  let config = runtime.config() |> runtime.with_max_live_exchanges(1)
+  let #(rt, outputs) = start_collecting(probe_server(), config)
+  let busy = reducer.new_exchange_id()
+  let assert Ok(Nil) =
+    runtime.send_frame(
+      rt,
+      busy,
+      probe,
+      call_frame("busy", "cooperative", json.object([])),
+      None,
+    )
+  let assert Ok(HandlerStarted(_)) = process.receive(probe, 1000)
+
+  runtime.send_frame(
+    rt,
+    reducer.new_exchange_id(),
+    probe,
+    cancel_frame("busy"),
+    None,
+  )
+  |> should.equal(Ok(Nil))
+  let assert Ok(HandlerSawCancel) = process.receive(probe, 1000)
+  expect_close(outputs, busy)
+
+  runtime.stop(rt)
+}
+
+pub fn only_a_checked_cancellation_passes_the_exchange_limit_test() {
+  let config =
+    runtime.config()
+    |> runtime.with_max_live_exchanges(1)
+    |> runtime.with_max_frame_bytes(400)
+  let #(rt, _outputs) = start_collecting(server.new([held_tool()]), config)
+  let send = fn(frame) {
+    runtime.send_frame(rt, reducer.new_exchange_id(), "ctx", frame, None)
+  }
+  let assert Ok(Nil) = send(call_frame("busy", "held", json.object([])))
+
+  let notification = <<
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}":utf8,
+  >>
+  send(notification) |> should.equal(Error(runtime.TooManyLiveExchanges(1, 1)))
+  send(<<"not json":utf8>>)
+  |> should.equal(Error(runtime.TooManyLiveExchanges(1, 1)))
+  // Size and depth are checked before a frame is decoded, at the limit too.
+  let assert Error(runtime.FrameTooLarge(_, 400)) =
+    send(cancel_frame(string.repeat("x", 400)))
+  let deep = string.repeat("[", 65) <> string.repeat("]", 65)
+  send(<<
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"busy\",\"x\":":utf8,
+    deep:utf8,
+    "}}":utf8,
+  >>)
+  |> should.equal(Error(runtime.FrameTooDeep(64)))
+
+  runtime.stop(rt)
+}
+
 // --- cancellation, timeouts and crashes --------------------------------------
+
+pub fn number_out_of_range_does_not_stop_the_runtime_test() {
+  let #(rt, outputs) = start_collecting(sample_server(), runtime.config())
+  let frames = [
+    "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":\"a\",\"x\":1e400}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1e400}",
+    "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":\"b\",\"params\":{\"x\":[-1e400]}}",
+    "1e400",
+  ]
+  list.each(frames, fn(frame) {
+    let exchange = reducer.new_exchange_id()
+    runtime.send_frame(rt, exchange, "ctx", <<frame:utf8>>, None)
+    |> should.equal(Ok(Nil))
+    let assert Ok(runtime.OutputWrite(written, answer)) =
+      process.receive(outputs, 1000)
+    written |> should.equal(exchange)
+    let assert Ok(text) = bit_array.to_string(answer)
+    string.contains(text, "-32700") |> should.be_true
+    expect_close(outputs, exchange)
+  })
+  runtime.stop(rt)
+}
+
+pub fn number_out_of_range_is_refused_at_the_exchange_limit_test() {
+  let config = runtime.config() |> runtime.with_max_live_exchanges(1)
+  let #(rt, _outputs) = start_collecting(server.new([held_tool()]), config)
+  let send = fn(frame) {
+    runtime.send_frame(rt, reducer.new_exchange_id(), "ctx", frame, None)
+  }
+  let assert Ok(Nil) = send(call_frame("busy", "held", json.object([])))
+  send(<<"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"x\":1e400}":utf8>>)
+  |> should.equal(Error(runtime.TooManyLiveExchanges(1, 1)))
+  runtime.stop(rt)
+}
 
 pub fn runtime_cancellation_test() {
   let label = "client-cancel"

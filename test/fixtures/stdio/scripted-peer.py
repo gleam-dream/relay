@@ -6,7 +6,12 @@ Tools, all returning one text block:
 - mutate: counts the call and answers.
 - count: the number of mutate calls received.
 - cancels: the number of notifications/cancelled received.
-subscriptions/listen is acknowledged and never notified.
+- exit: exits without answering.
+- keep: is not answered, also when it is cancelled.
+- flush: answers every kept call, then itself.
+Any other cancelled request is answered late. subscriptions/listen is
+acknowledged and never notified; with the argument "silent" it is not
+acknowledged either, and with "quiet" its cancellation is not answered.
 """
 
 import json
@@ -15,6 +20,10 @@ import time
 
 mutations = 0
 cancels = 0
+kept = []
+streams = set()
+silent = "silent" in sys.argv
+quiet = "quiet" in sys.argv
 
 
 def send(message):
@@ -40,8 +49,13 @@ for line in sys.stdin:
     params = request.get("params", {})
     if method == "notifications/cancelled":
         cancels += 1
-        text(params["requestId"], "late")
+        if params["requestId"] not in kept and params["requestId"] not in streams:
+            text(params["requestId"], "late")
+    elif method == "subscriptions/listen" and silent:
+        pass
     elif method == "subscriptions/listen":
+        if quiet:
+            streams.add(request["id"])
         send(
             {
                 "jsonrpc": "2.0",
@@ -64,3 +78,11 @@ for line in sys.stdin:
             text(request["id"], mutations)
         elif name == "cancels":
             text(request["id"], cancels)
+        elif name == "keep":
+            kept.append(request["id"])
+        elif name == "flush":
+            for request_id in kept:
+                text(request_id, "kept")
+            text(request["id"], "flushed")
+        elif name == "exit":
+            sys.exit(0)

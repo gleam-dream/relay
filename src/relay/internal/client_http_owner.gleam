@@ -2,9 +2,10 @@
 //// retains its HTTP Gun body; this process supplies only cancellation.
 
 import gleam/erlang/process.{type Pid, type Subject}
-import gleam/int
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import http_gun/cancellation.{type Token}
+import relay/internal/wait
 
 pub type Failure {
   TimedOut
@@ -44,15 +45,8 @@ type State {
   )
 }
 
-@external(erlang, "relay_ffi", "monotonic_time_ms")
-fn now() -> Int
-
 @external(erlang, "relay_ffi", "rescue_run")
 fn rescue(run: fn() -> a) -> Result(a, String)
-
-// Public cancellation tokens expose a latch rather than a selector. Poll only
-// that latch; caller/worker exits and commands wake the owner immediately.
-const cancellation_poll_ms = 10
 
 // The owned HTTP peer has one explicit close signal. Borrowed clients do not.
 pub fn peer_lifetime() -> Pid {
@@ -96,14 +90,8 @@ pub fn acquire(
         cancellation,
       ))
     })
-  let monitor = process.monitor(pid)
-  let result =
-    process.new_selector()
-    |> process.select(reply)
-    |> process.select_specific_monitor(monitor, fn(_) { Error(HeadersFailed) })
-    |> process.selector_receive_forever
-  let _ = process.demonitor_process(monitor)
-  result
+  wait.for(reply, from: pid, limit: wait.unlimited, sending: fn() { Nil })
+  |> result.unwrap(Error(HeadersFailed))
 }
 
 pub fn token(owner: Owner) -> Token {
@@ -111,65 +99,43 @@ pub fn token(owner: Owner) -> Token {
 }
 
 pub fn finish(owner: Owner) -> Option(Failure) {
-  let monitor = process.monitor(owner.pid)
-  let reply = process.new_subject()
-  process.send(owner.commands, Finish(reply))
-  let result =
-    process.new_selector()
-    |> process.select_map(reply, Ok)
-    |> process.select_specific_monitor(monitor, fn(_) { Error(Nil) })
-    |> process.selector_receive_forever
-  case result {
-    Ok(reason) -> {
-      let _ =
-        process.new_selector()
-        |> process.select_specific_monitor(monitor, fn(_) { Nil })
-        |> process.selector_receive_forever
-      reason
-    }
-    Error(Nil) -> Some(Cancelled)
-  }
+  let reason =
+    ask(owner, Finish)
+    |> result.unwrap(Some(Cancelled))
+  // Nothing of the request outlives this call.
+  let _ =
+    wait.for(process.new_subject(), owner.pid, wait.unlimited, fn() { Nil })
+  reason
 }
 
 pub fn establish(owner: Owner) -> Result(Nil, Failure) {
-  let monitor = process.monitor(owner.pid)
-  let reply = process.new_subject()
-  process.send(owner.commands, Established(reply))
-  let result =
-    process.new_selector()
-    |> process.select(reply)
-    |> process.select_specific_monitor(monitor, fn(_) { Error(Cancelled) })
-    |> process.selector_receive_forever
-  let _ = process.demonitor_process(monitor)
-  result
+  ask(owner, Established) |> result.unwrap(Error(Cancelled))
 }
 
-fn bound(state: State) -> Option(Int) {
+fn ask(
+  owner: Owner,
+  message: fn(Subject(a)) -> Message,
+) -> Result(a, wait.Ended) {
+  let reply = process.new_subject()
+  use <- wait.for(reply, from: owner.pid, limit: wait.unlimited)
+  process.send(owner.commands, message(reply))
+}
+
+fn limit(state: State) -> wait.Limit {
   case state.phase {
-    Streaming -> state.stream_deadline
-    Stopped(_) -> None
-    Acquiring(_) | Opening -> Some(state.opening_deadline)
+    Streaming -> wait.Limit(state.stream_deadline, state.cancellation)
+    Stopped(_) -> wait.unlimited
+    Acquiring(_) | Opening ->
+      wait.Limit(Some(state.opening_deadline), state.cancellation)
   }
 }
 
 fn failure(state: State) -> Option(Failure) {
-  case state.phase {
-    Stopped(reason) -> Some(reason)
-    _ -> {
-      let cancelled = case state.cancellation {
-        Some(token) -> cancellation.is_cancelled(token)
-        None -> False
-      }
-      let expired = case bound(state) {
-        Some(at) -> now() >= at
-        None -> False
-      }
-      case cancelled, expired {
-        True, _ -> Some(Cancelled)
-        False, True -> Some(TimedOut)
-        False, False -> None
-      }
-    }
+  case state.phase, wait.ended(limit(state)) {
+    Stopped(reason), _ -> Some(reason)
+    _, Some(wait.Expired) -> Some(TimedOut)
+    _, Some(_) -> Some(Cancelled)
+    _, None -> None
   }
 }
 
@@ -202,25 +168,14 @@ fn loop(state: State) -> Nil {
 }
 
 fn receive(state: State) -> Nil {
-  let deadline_wait =
-    option.map(bound(state), fn(at) { int.max(0, at - now()) })
-  let wait = case state.phase, state.cancellation, deadline_wait {
-    Stopped(_), _, _ -> None
-    _, Some(_), Some(left) -> Some(int.min(cancellation_poll_ms, left))
-    _, Some(_), None -> Some(cancellation_poll_ms)
-    _, None, remaining -> remaining
-  }
   let selector =
     process.new_selector()
     |> process.select(state.owner.commands)
     |> process.select_monitors(Down)
     |> process.select_trapped_exits(LinkedExit)
-  let message = case wait {
-    Some(wait) -> process.selector_receive(selector, wait)
-    None -> Ok(process.selector_receive_forever(selector))
-  }
-  case message {
-    Error(Nil) -> loop(state)
+  case wait.receive(selector, limit(state)) {
+    // `failure` tells why.
+    Error(_) -> loop(state)
     Ok(Down(process.ProcessDown(monitor: monitor, ..))) ->
       case monitor == state.caller, state.peer == Some(monitor), state.phase {
         True, _, _ -> stop_worker(state.worker)

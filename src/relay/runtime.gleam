@@ -69,6 +69,7 @@ import gleam/result
 import gleam/time/duration.{type Duration}
 import relay/internal/carrier
 import relay/internal/emit
+import relay/internal/frame as inbound
 import relay/internal/held.{type Held}
 import relay/internal/protocol/v2026_07_28 as v2026
 import relay/internal/request_owner
@@ -111,7 +112,8 @@ pub fn config() -> Config {
 }
 
 /// How many exchanges may be open at once; a frame beyond it fails with
-/// `TooManyLiveExchanges`.
+/// `TooManyLiveExchanges`. Only `notifications/cancelled` still passes, so a
+/// peer can always free a place.
 pub fn with_max_live_exchanges(config: Config, count: Int) -> Config {
   Config(..config, max_live_exchanges: count)
 }
@@ -763,19 +765,12 @@ fn receive_frame(
 ) -> #(State(context), Result(Nil, FrameError)) {
   case state.closed, inbound {
     True, _ -> #(state, Error(RuntimeStopped))
-    False, Decoded(frame) ->
-      admit(state, exchange, context, fn() { frame }, correlation)
+    False, Decoded(frame) -> admit(state, exchange, context, frame, correlation)
     False, Encoded(bytes) ->
       case check(state.config, exchange, bytes) {
         Error(error) -> #(state, Error(error))
         Ok(Nil) ->
-          admit(
-            state,
-            exchange,
-            context,
-            fn() { reducer.decode(bytes) },
-            correlation,
-          )
+          admit(state, exchange, context, reducer.decode(bytes), correlation)
       }
   }
 }
@@ -809,18 +804,19 @@ fn check(
   }
 }
 
-// `frame` decodes the frame; it runs only once the frame has a slot, so a
-// frame refused for capacity is never decoded.
+// At the limit only a cancellation passes: it ends an exchange and never
+// holds a slot itself.
 fn admit(
   state: State(context),
   exchange: ExchangeId,
   context: context,
-  frame: fn() -> reducer.Frame,
+  frame: reducer.Frame,
   correlation: Option(Correlation),
 ) -> #(State(context), Result(Nil, FrameError)) {
   let exchange_int = reducer.exchange_id_to_int(exchange)
   let config = state.config
-  case state.live_exchanges >= config.max_live_exchanges {
+  let full = state.live_exchanges >= config.max_live_exchanges
+  case full && !is_cancellation(frame) {
     True -> {
       emit.frame_rejected(
         exchange_int,
@@ -836,7 +832,6 @@ fn admit(
       )
     }
     False -> {
-      let frame = frame()
       let correlation =
         carrier.resolve(correlation, reducer.frame_correlation(frame))
       let #(next, effects) =
@@ -864,6 +859,13 @@ fn admit(
       let state = list.fold(effects, state, interpret)
       #(State(..state, frame_correlation: None), Ok(Nil))
     }
+  }
+}
+
+fn is_cancellation(frame: reducer.Frame) -> Bool {
+  case inbound.admission(frame) {
+    v2026.AdmittedNotification(v2026.Cancelled(_)) -> True
+    _ -> False
   }
 }
 

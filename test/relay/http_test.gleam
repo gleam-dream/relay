@@ -300,6 +300,12 @@ pub fn streamable_http_loopback_test() {
     Ok("application/json"),
   )
 
+  // A number outside the range of a float is a malformed body.
+  let assert Ok(#(400, _, _)) =
+    local_request(port, "post", headers("server/discover", "application/json"), <<
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"x\":1e400}":utf8,
+    >>)
+
   // The routing headers must match the body.
   let assert Ok(#(400, _, _)) =
     local_request(port, "post", headers("tools/list", "application/json"), body)
@@ -930,6 +936,23 @@ pub fn mounted_handler_refuses_bad_requests_test() {
       testing.request("subscriptions/listen", listen_params()),
     )
   listen.status |> should.equal(406)
+}
+
+pub fn host_must_be_an_authority_test() {
+  let handler = mounted(http.new(echo_server()))
+  let status = fn(host) {
+    http.handle(handler, echo_call("x") |> request.set_host(host)).status
+  }
+  status("[::1]") |> should.equal(200)
+  status("[::1]:8080") |> should.equal(200)
+  status("[::1].evil.example") |> should.equal(403)
+  status("[::1]junk") |> should.equal(403)
+  status("[::1]:80.evil.example") |> should.equal(403)
+  status("[::1") |> should.equal(403)
+  status("[::1]:-1") |> should.equal(403)
+  status("[::1]:99999") |> should.equal(403)
+  status("[localhost]") |> should.equal(403)
+  status("localhost:+80") |> should.equal(403)
 }
 
 fn origin_status(handler: http.Handler(Nil), origin: String) -> Int {

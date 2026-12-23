@@ -33,7 +33,22 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Over HTTP, an annotated argument that is not a string, boolean, integer or
   null is refused with `InvalidArguments` before sending.
 
+- An in-process call is cancelled when its caller exits, as on stdio. A listen
+  stream is cancelled when the process that opened it exits, on stdio and in
+  process.
+- `next_notification` on a stream of an exited stdio child fails with
+  `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
+  the application closed reports the same; it used to say `NotSent`. Known limit:
+  a stdio read that waits while the stream or the client is closed still says
+  `Cancelled(MaybeSent)`.
+
 ### Fixed
+
+- A message with a number that fits no float, such as `1e400`, is answered with
+  a parse error, and over HTTP with status 400. It used to stop a stdio server,
+  or a runtime fed through `runtime.send_frame`, with every call in progress.
+  Over HTTP it crashed only its own request. Arguments of a `tools/call` keep
+  such numbers, as before.
 
 - The HTTP server no longer answers a call with a progress notification and
   status 200. When a buffered call ends without its response, for example
@@ -49,3 +64,32 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   headers of annotated arguments, which MCP 2026-07-28 requires. Servers that
   check them refused these calls before. An annotated integer outside
   -(2^53 - 1) to 2^53 - 1 is refused with `InvalidArguments` before sending.
+
+- A stdio or in-process call after `close` fails at once with
+  `ConnectionClosed(NotSent)`. It used to wait for its timeout on stdio and to
+  crash the caller in process.
+- An in-process call is limited only by the client's timeout and deadline. It
+  used to fail after 30 seconds with an internal error, whatever the timeout.
+- **A stdio call that times out no longer closes the child.** Only that call
+  ends, and the server is told, as with a cancelled call. The same holds for a
+  listen that times out before its acknowledgement. A child that hangs
+  stays running, and each call waits out its own timeout. `client.close` closes
+  the child's pipes but does not kill it.
+- A call or listen whose view was already cancelled, or whose deadline had
+  passed, starts nothing on any transport and reports `NotSent`. In process it
+  used to start the handler.
+- An in-process call beyond 100 open calls and streams fails with
+  `TooManyPendingCalls(100)`. It used to say `ConnectionClosed(NotSent)`.
+- Reading a stdio or in-process listen stream ends it when its view is cancelled
+  or its deadline has passed. A listen that is cancelled while it waits for its turn on
+  stdio is never sent.
+- Notifications that arrive late for a closed stdio stream are dropped. They
+  could overflow the buffers and end the connection. Known limit: closing 256
+  or more old streams a second time can make the client forget a cancelled
+  call. If the child still answers that call, the connection ends.
+- A server at its exchange limit still accepts `notifications/cancelled`.
+- A handler mounted with `http.handle` reads `Host` with the parser it uses for
+  `Origin`. It refuses text after a bracketed address, such as
+  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port of
+  more than five digits or above 65535, and an IPv6 address without brackets. A listener started with
+  `http.start` still checks only the part of `Host` before its first colon.
