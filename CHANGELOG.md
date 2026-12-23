@@ -78,8 +78,13 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Notifications that arrive late for a closed stdio stream are dropped. They
   could overflow the buffers and end the connection.
 - A server at its exchange limit still accepts `notifications/cancelled`.
-- A handler mounted with `http.handle` reads `Host` with the parser it uses for
+- The HTTP server reads the whole `Host` header with the parser it uses for
   `Origin`. It refuses text after a bracketed address, such as
   `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port outside 0
   to 65535, and an IPv6 address without brackets. A listener started with
-  `http.start` still checks only the part of `Host` before its first colon.
+  `http.start` used to check only the part before the first colon, so it accepted
+  `localhost:80.evil.example`.
+- A listener bound to an IPv6 address, such as `::1`, answers requests to its own
+  address. It used to refuse them with 403.
+- A mounted handler checks the `Host` header, and `request.host` only when there
+  is no such header. It refuses a request with more than one.

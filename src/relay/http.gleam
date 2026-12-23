@@ -2078,7 +2078,7 @@ fn validate_headers(
   request: Request(BitArray),
   config: Config(context),
 ) -> Result(Bool, #(Int, telemetry.RejectReason)) {
-  use _ <- result.try(case host_allowed(request.host, allowed_hosts(config)) {
+  use _ <- result.try(case host_accepted(request, allowed_hosts(config)) {
     True -> Ok(Nil)
     False -> Error(#(403, telemetry.HostNotAllowed))
   })
@@ -2155,6 +2155,23 @@ fn media_type(content_type: String) -> String {
   case string.split(string.lowercase(content_type), on: ";") {
     [first, ..] -> string.trim(first)
     [] -> ""
+  }
+}
+
+// The header is read as it was sent. `request.host` is what the web server made
+// of it, and Mist drops everything from the first colon on. It counts only for
+// a mounted request without the header.
+fn host_accepted(request: Request(BitArray), allowed: List(String)) -> Bool {
+  let sent =
+    list.filter(request.headers, fn(header) {
+      string.lowercase(header.0) == "host"
+    })
+  case sent {
+    [] -> host_allowed(request.host, allowed)
+    [#(_, host)] -> host_allowed(string.trim(host), allowed)
+    // More than one Host is ambiguous. Mist collapses repeated headers, so
+    // only a mounted host reaches this.
+    _ -> False
   }
 }
 
