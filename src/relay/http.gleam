@@ -1797,55 +1797,43 @@ fn buffered(
   timeout_ms: Int,
 ) -> http_mist.Reply {
   let deadline = monotonic_ms() + timeout_ms
-  case collect(broker, deadline, []) {
-    Collected(frames, status) -> {
+  case collect(broker, deadline) {
+    Collected(response, status) -> {
       finish(broker, rt)
-      http_mist.Buffered(respond(frames, status))
+      http_mist.Buffered(json_response(option.unwrap(status, 200), response))
     }
     TooLate -> {
       finish(broker, rt)
-      http_mist.Buffered(plain(
-        504,
-        "Relay response timed out or exceeded its limit",
-      ))
+      http_mist.Buffered(no_response())
     }
   }
 }
 
 type Collection {
-  /// The frames, and the HTTP status of the last one when it was already
-  /// classified as the response.
-  Collected(frames: List(BitArray), status: Option(Int))
+  /// The response frame and the HTTP status its error code requires, if any.
+  Collected(response: BitArray, status: Option(Int))
   TooLate
 }
 
 const poll_ms = 50
 
-fn collect(
-  broker: Broker(context),
-  deadline: Int,
-  frames: List(BitArray),
-) -> Collection {
+fn collect(broker: Broker(context), deadline: Int) -> Collection {
   let remaining = deadline - monotonic_ms()
   case remaining <= 0 {
     True -> TooLate
     False ->
       case next(broker, int.min(remaining, poll_ms), process.new_selector()) {
-        http_mist.Idle -> collect(broker, deadline, frames)
+        http_mist.Idle -> collect(broker, deadline)
         // Nothing selects a closure here: the request owner watches it.
         http_mist.Gone -> TooLate
-        http_mist.Ended ->
-          case frames {
-            [] -> TooLate
-            _ -> Collected(list.reverse(frames), final_status(frames))
-          }
-        http_mist.Data(bytes) -> {
-          let frames = [bytes, ..frames]
+        // A response returns below as soon as it arrives, so output that
+        // ends here carried notifications at most.
+        http_mist.Ended -> TooLate
+        http_mist.Data(bytes) ->
           case v2026.response_status(bytes) {
-            Ok(status) -> Collected(list.reverse(frames), status)
-            Error(Nil) -> collect(broker, deadline, frames)
+            Ok(status) -> Collected(bytes, status)
+            Error(Nil) -> collect(broker, deadline)
           }
-        }
       }
   }
 }
@@ -2291,24 +2279,20 @@ fn parameter_header_matches(
 
 // --- responses ---------------------------------------------------------------
 
+// Answers output that already ended: only a last frame that is a response
+// counts, so notifications alone, or nothing at all, are no response.
 fn respond_with_frames(frames: List(BitArray)) -> Response(BytesTree) {
-  respond(frames, final_status(list.reverse(frames)))
+  let response = {
+    use last <- result.try(list.last(frames))
+    use status <- result.map(v2026.response_status(last))
+    json_response(option.unwrap(status, 200), last)
+  }
+  result.lazy_unwrap(response, no_response)
 }
 
-// The HTTP status of the newest frame, given newest first.
-fn final_status(newest_first: List(BitArray)) -> Option(Int) {
-  case newest_first {
-    [bytes, ..] -> v2026.http_response_status(bytes)
-    [] -> None
-  }
-}
-
-// Answers with the last frame under an HTTP status worked out earlier.
-fn respond(frames: List(BitArray), status: Option(Int)) -> Response(BytesTree) {
-  case list.last(frames) {
-    Error(Nil) -> plain(500, "Relay produced no response")
-    Ok(bytes) -> json_response(option.unwrap(status, 200), bytes)
-  }
+// The output ended or ran out of time before a response arrived.
+fn no_response() -> Response(BytesTree) {
+  plain(504, "Relay response timed out or exceeded its limit")
 }
 
 fn json_response(status: Int, bytes: BitArray) -> Response(BytesTree) {
