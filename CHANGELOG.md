@@ -11,8 +11,35 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   argument in an `Mcp-Param-*` header. Before, this took a whole input schema
   written by hand.
 
+- `client.with_exit_grace(duration)` sets how long a stdio child may take to
+  finish once its input has ended. The default is 10 seconds.
+
 ### Changed
 
+- **On Linux and macOS a stdio child now ends with its client, and so does
+  everything it started.** Before, a program that ignored the end of its input
+  kept running after `client.close`, and after the application was killed.
+  - After `client.close` the child has 10 seconds to finish. Then it gets `TERM`,
+    and 2 seconds later `KILL`. `close` still returns at once, so a new client can
+    overlap with the old child for about 12 seconds.
+  - **If your server needs longer to finish, raise the time:**
+
+    ```gleam
+    // Before
+    client.stdio("my-server", [])
+
+    // After
+    client.stdio("my-server", [])
+    |> client.with_exit_grace(duration.seconds(60))
+    ```
+
+  - When a child exits by itself, what it left running is ended too. A program
+    that must live on has to leave the process group, as a daemon does.
+  - Relay starts the child through a small fixed `/bin/sh` script, never reading
+    the command as shell text. Each child has three or four small helper
+    processes and sees the extra variables `PWD`, `SHLVL` and, on some systems,
+    `_`.
+  - On Windows, and without `/bin/sh`, `cat` or `sleep`, nothing changes.
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
   annotations, so a tool may disappear after you upgrade.** Nothing reports
   a hidden tool. `call` and `call_discovered` refuse it with
@@ -41,8 +68,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   the application closed reports the same; it used to say `NotSent`.
 - **A stdio call that times out no longer closes the child.** Only that call
   ends, and the server is told. A child that hangs stays running, and
-  each call waits out its own timeout. `client.close` closes the child's pipes
-  but does not kill it. The same holds for a listen that times out before its
+  each call waits out its own timeout. The same holds for a listen that times out before its
   acknowledgement.
 - Each stdio or in-process listen stream keeps up to 256 unread notifications.
   One more ends that stream alone, with `MalformedResponse` after its reader

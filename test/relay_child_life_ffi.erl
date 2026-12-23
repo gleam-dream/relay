@@ -17,7 +17,8 @@ alive(Group) ->
 %% Runs Function of the test module in a VM of its own.
 start_vm(Function) ->
     Paths = lists:append([["-pa", Path] || Path <- code:get_path(), filelib:is_dir(Path)]),
-    Call = "'relay@stdio_child_life_test':" ++ binary_to_list(Function) ++ "().",
+    %% In a process of its own, because output waits until `-eval` is done.
+    Call = "spawn(fun 'relay@stdio_child_life_test':" ++ binary_to_list(Function) ++ "/0).",
     erlang:open_port(
         {spawn_executable, os:find_executable("erl")},
         [stream, binary, use_stdio, exit_status,

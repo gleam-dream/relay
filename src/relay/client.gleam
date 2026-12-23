@@ -68,6 +68,7 @@
 //// | HTTP request size | 1 MiB, then `InvalidArguments` | HTTP Gun's `with_max_request_body_bytes`, through `with_http_client` |
 //// | listings | 256 pages, 10,000 items | `with_listing_limits` |
 //// | stdio pending calls | 64, then `TooManyPendingCalls` | `with_max_pending_calls` |
+//// | time for a stdio child to finish after `close` | 10 s | `with_exit_grace` |
 //// | input methods advertised | none | `with_input_methods` |
 //// | headers over plain HTTP to a non-loopback host | refused | `allow_plaintext_headers` |
 //// | retries | none: decide with `evidence` | |
@@ -147,6 +148,7 @@ pub opaque type Config {
     ca_cert_file: Option(String),
     http_client: Option(http_gun.Client),
     max_pending_calls: Int,
+    exit_grace: Duration,
     label: Option(String),
     environment: fn() -> List(#(String, String)),
   )
@@ -167,6 +169,7 @@ fn defaults(target: Target) -> Config {
     ca_cert_file: None,
     http_client: None,
     max_pending_calls: 64,
+    exit_grace: duration.seconds(10),
     label: None,
     environment: fn() { [] },
   )
@@ -296,9 +299,27 @@ fn unbracket(host: String) -> String {
 }
 
 /// A server launched as a local child process that speaks MCP on its
-/// standard input and output. The executable runs directly, never through a
-/// shell. The command is held in a closure, so it does not print in
-/// `string.inspect`, crash reports or logs.
+/// standard input and output. The command is held in a closure, so it does not
+/// print in `string.inspect`, crash reports or logs. It is never read as shell
+/// text.
+///
+/// The child ends with its client, and so does everything it started: after
+/// `close`, after the process that connected exits, and also when this VM is
+/// killed. It gets time to finish first (`with_exit_grace`). When the child
+/// exits by itself, what it left running is ended too. For this, Relay starts
+/// the child through a small fixed `/bin/sh` script. Each child therefore has
+/// three or four small helper processes, one of which runs `sleep` every second,
+/// and sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`.
+///
+/// This does not cover:
+///
+/// - a program that leaves the process group of the child, as a daemon does;
+/// - Windows, and a system without `/bin/sh`, `cat` or `sleep`. There the
+///   executable is started by itself, and only its input ends. A child that
+///   ignores that, and what it started, can keep running;
+/// - the end of a VM with `halt` or `init:stop` while a child does not read a
+///   large request. The VM waits until the child ends. Close the client first,
+///   and the wait is at most the exit grace and three seconds.
 ///
 /// The child does not inherit this VM's environment. It receives only the
 /// variables a program needs to run (`HOME`, `LOGNAME`, `PATH`, `SHELL`,
@@ -428,6 +449,15 @@ pub fn with_http_client(config: Config, client: http_gun.Client) -> Config {
 /// One more fails with `TooManyPendingCalls`.
 pub fn with_max_pending_calls(config: Config, count: Int) -> Config {
   Config(..config, max_pending_calls: count)
+}
+
+/// How long a stdio child may run once its input has ended, which `close`
+/// does. After that, the child and what it started are asked to stop with
+/// `TERM`, and two seconds later they are ended with `KILL`. The time is
+/// rounded up to whole seconds. Give a server more when it finishes calls that
+/// take longer than this. It has no effect on Windows; see `stdio`.
+pub fn with_exit_grace(config: Config, grace: Duration) -> Config {
+  Config(..config, exit_grace: grace)
 }
 
 /// The `client` label in Relay's client telemetry, and the HTTP Gun label of
@@ -853,7 +883,9 @@ pub fn connect(config: Config) -> Result(Client, Error) {
 /// waiting for them. Closing during HTTP header acquisition returns
 /// `Cancelled(NotSent)`; an already-dispatched call retains `MaybeSent`. Over
 /// HTTP its connection closes, which cancels it on the server; over stdio the
-/// child is closed; in process its handler is cancelled and keeps the
+/// input of the child ends, and the child may run for up to about 12 seconds
+/// more (`with_exit_grace`), so a new client can overlap with the old child;
+/// in process its handler is cancelled and keeps the
 /// runtime's cancellation grace. A caller's HTTP Gun client
 /// (`with_http_client`) is not stopped, so calls in flight through it run
 /// until they end; cancel them with `with_cancellation`.
@@ -1537,7 +1569,12 @@ fn stdio_peer(
   stdio_client.connect(
     fn() {
       let #(executable, arguments) = command()
-      stdio_client.Command(executable, arguments, config.environment())
+      stdio_client.Command(
+        executable:,
+        arguments:,
+        environment: config.environment(),
+        exit_grace_ms: ms(config.exit_grace),
+      )
     },
     timeout_ms: ms(config.connect_timeout),
     max_frame_bytes: config.max_response_bytes,

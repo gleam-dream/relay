@@ -2,9 +2,11 @@
 //// operating system. Every test asks for the whole process group: the child,
 //// what the child started, and any helper of Relay.
 
+import gleam/dynamic/decode
 import gleam/erlang/atom.{type Atom}
 import gleam/erlang/port.{type Port}
 import gleam/erlang/process
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None}
@@ -32,6 +34,9 @@ fn tell_groups() -> Nil
 
 @external(erlang, "relay_ffi", "monotonic_time_ms")
 fn monotonic_ms() -> Int
+
+@external(erlang, "relay_ffi", "read_file")
+fn read_file(path: String) -> Result(String, String)
 
 /// Never looks at its input.
 const hangs = "exec sleep 60"
@@ -129,4 +134,55 @@ pub fn a_child_that_exits_leaves_nothing_behind_test_() {
   let assert Error(error) = client.discover(peer)
   let assert client.ConnectionClosed(client.NotSent) = client.reason(error)
   client.close(peer)
+}
+
+/// A child that behaves gets its time, and one that hangs gets no more.
+pub fn the_exit_grace_is_a_setting_test_() {
+  use <- seconds(30)
+  let done = "build/child-life-" <> int.to_string(monotonic_ms())
+  let grace = client.with_exit_grace(_, duration.milliseconds(1500))
+  let #(hanging, hanging_group) = start(grace(shell(hangs)))
+  let #(finishing, finishing_group) =
+    client.stdio("/bin/sh", [
+      "-c",
+      "cat >/dev/null; sleep 1; echo finished >\"$0\"",
+      done,
+    ])
+    |> grace
+    |> start
+  close(hanging)
+  close(finishing)
+  process.sleep(1000)
+  assert alive(hanging_group)
+  assert wait_until_gone(hanging_group, 25)
+  assert wait_until_gone(finishing_group, 25)
+  assert read_file(done) == Ok("finished\n")
+}
+
+/// Answers each request with its own arguments, in an error message.
+const tells_arguments =
+  "
+import json, sys
+for line in sys.stdin:
+    error = {'code': 1, 'message': json.dumps(sys.argv[1:])}
+    answer = {'jsonrpc': '2.0', 'id': json.loads(line)['id'], 'error': error}
+    print(json.dumps(answer), flush=True)
+"
+
+pub fn arguments_are_never_shell_text_test() {
+  let arguments = ["", "two words", "$(exit 1)", "a'b\"c", "*", "-e", "x;y\nz"]
+  let assert Ok(peer) =
+    client.stdio("python3", ["-c", tells_arguments, ..arguments])
+    |> client.connect
+  let assert Error(error) = client.discover(peer)
+  let assert client.RpcError(1, message, _) = client.reason(error)
+  assert json.parse(message, decode.list(decode.string)) == Ok(arguments)
+  client.close(peer)
+}
+
+pub fn a_file_that_nobody_may_execute_is_refused_test() {
+  let assert Error(error) =
+    client.stdio("./test/fixtures/stdio/scripted-peer.py", [])
+    |> client.connect
+  assert client.reason(error) == client.ConnectFailed
 }
