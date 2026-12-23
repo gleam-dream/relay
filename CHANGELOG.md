@@ -29,7 +29,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 - An in-process call is cancelled when its caller exits, as on stdio. A listen
   stream is cancelled when the process that opened it exits, on stdio and in
-  process, even if another process reads it.
+  process.
 - `next_notification` on a stream of an exited stdio child fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
   the application closed reports the same; it used to say `NotSent`.
