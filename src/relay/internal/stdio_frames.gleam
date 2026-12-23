@@ -49,9 +49,14 @@ pub fn feed_framer(
       [],
     )
     False -> {
-      let combined = bit_array.append(framer.buffer, input)
+      // The buffer holds no newline, so only the input is scanned.
       let #(remaining, frames, dropping_tail) =
-        extract_frames(combined, framer.max_frame_bytes, [])
+        extract_frames(
+          <<framer.buffer:bits, input:bits>>,
+          find_newline(input, bit_array.byte_size(framer.buffer)),
+          framer.max_frame_bytes,
+          [],
+        )
       #(
         Framer(
           buffer: remaining,
@@ -78,10 +83,11 @@ pub fn finish_framer(framer: Framer) -> List(FramerResult) {
 
 fn extract_frames(
   bytes: BitArray,
+  newline: Option(Int),
   max_frame_bytes: Int,
   acc: List(FramerResult),
 ) -> #(BitArray, List(FramerResult), Bool) {
-  case find_newline(bytes, 0) {
+  case newline {
     None -> {
       let size = bit_array.byte_size(bytes)
       case size > max_frame_bytes {
@@ -103,7 +109,7 @@ fn extract_frames(
         True -> FrameOversized(size, max_frame_bytes)
         False -> Frame(clean_line)
       }
-      extract_frames(rest, max_frame_bytes, [res, ..acc])
+      extract_frames(rest, find_newline(rest, 0), max_frame_bytes, [res, ..acc])
     }
   }
 }
