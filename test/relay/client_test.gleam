@@ -617,8 +617,6 @@ pub fn in_process_deadline_and_cancellation_cancel_the_handler_test() {
   client.close(peer)
 }
 
-// A view may allow more time than the client's timeout; the shorter one wins
-// and the handler is told.
 pub fn in_process_work_that_already_ended_starts_no_handler_test() {
   let started = process.new_subject()
   let recording =
@@ -713,6 +711,8 @@ pub fn in_process_slow_access_policy_holds_nobody_else_test() {
   client.close(peer)
 }
 
+// A view may allow more time than the client's timeout; the shorter one wins
+// and the handler is told.
 pub fn in_process_timeout_ends_a_call_whose_view_allows_more_test() {
   let observed = process.new_subject()
   let assert Ok(peer) =

@@ -34,9 +34,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
   the application closed reports the same; it used to say `NotSent`.
 - **A stdio call that times out no longer closes the child.** Only that call
-  ends, and the server is told. A child that hangs stays until you call
-  `client.close`; until then each call waits out its own timeout. The same
-  holds for a listen that times out before its acknowledgement.
+  ends, and the server is told. A child that hangs stays running, and
+  each call waits out its own timeout. `client.close` closes the child's pipes
+  but does not kill it. The same holds for a listen that times out before its
+  acknowledgement.
 - Each stdio or in-process listen stream keeps up to 256 unread notifications.
   One more ends that stream alone, with `MalformedResponse` after its reader
   took the 256. Before, all streams of a child shared one buffer: overflowing it
@@ -102,6 +103,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Reading an in-process stream after `close_subscription` fails with
   `ConnectionClosed(Completed)` instead of returning `Ok(None)`.
 - A server at its exchange limit still accepts `notifications/cancelled`.
-- The HTTP server reads `Host` with the parser it uses for `Origin`. It refuses
-  text after a bracketed address, such as `[::1].evil.example`, a port outside 0
-  to 65535, and an IPv6 address without brackets.
+- A handler mounted with `http.handle` reads `Host` with the parser it uses for
+  `Origin`. It refuses text after a bracketed address, such as
+  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port of
+  more than five digits or above 65535, and an IPv6 address without brackets. A listener started with
+  `http.start` still checks only the part of `Host` before its first colon.

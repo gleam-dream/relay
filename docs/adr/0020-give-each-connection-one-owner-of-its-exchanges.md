@@ -58,8 +58,8 @@ again after an overflow loses nothing.
 
 - A server that answers with a wrong id is noticed when the call times out, and
   not at once.
-- A child that hangs is not closed for the caller. Each call waits out its own
-  timeout until somebody calls `client.close`.
+- A child that hangs is not closed for the caller, and each call waits out its
+  own timeout. `client.close` closes the child's pipes but does not kill it.
 - Memory is bounded for each stream, not for each client.
 - Notifications that were unread when the child exited are still delivered,
   before the stream reports its end.
