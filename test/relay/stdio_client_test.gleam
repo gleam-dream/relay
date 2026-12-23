@@ -31,6 +31,9 @@ fn mailbox_size(pid: process.Pid) -> Int
 @external(erlang, "relay_copy_ffi", "linked_heap_bytes")
 fn linked_heap_bytes() -> Int
 
+@external(erlang, "erlang", "processes")
+fn processes() -> List(process.Pid)
+
 fn milliseconds() -> Codec(Int) {
   use value <- codec.field("ms", codec.int(), get: fn(value) { value })
   codec.success(value)
@@ -767,6 +770,57 @@ pub fn streams_closed_again_do_not_displace_a_cancelled_call_test() {
   assert answer(peer, "flush") == "flushed"
   assert answer(peer, "count") == "0"
   client.close(peer)
+}
+
+// Gives the child a call during which it reads nothing, and one that is larger
+// than the pipe. Both time out, and the child is told of both.
+fn fill_the_pipe(peer: client.Client, deaf_for: Int) -> Nil {
+  let brief = fn() {
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+  }
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(brief(), scripted("deaf"), deaf_for) |> reason_support.of
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(brief(), large(), string.repeat("x", 300_000))
+    |> reason_support.of
+  Nil
+}
+
+fn large() -> tool.Definition(String, List(content.ContentBlock)) {
+  tool.define_content("mutate", {
+    use text <- codec.field("text", codec.string(), get: fn(text) { text })
+    codec.success(text)
+  })
+}
+
+pub fn full_pipe_does_not_hold_what_the_child_sends_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  fill_the_pipe(peer, 3000)
+  let assert Ok(Some(_)) =
+    client.next_notification(stream, duration.milliseconds(1500))
+  client.close(peer)
+}
+
+pub fn request_behind_a_full_pipe_is_not_sent_test() {
+  let peer = connect()
+  fill_the_pipe(peer, 1500)
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+    |> client.call(large(), string.repeat("x", 300_000))
+    |> reason_support.of
+  // The child reads again, and only the first large call reached it.
+  assert answer(peer, "count") == "1"
+  client.close(peer)
+}
+
+pub fn close_leaves_no_process_behind_a_full_pipe_test() {
+  let before = list.length(processes())
+  let peer = connect()
+  fill_the_pipe(peer, 3000)
+  client.close(peer)
+  process.sleep(300)
+  assert list.length(processes()) <= before
 }
 
 pub fn unread_stream_ends_at_its_deadline_test() {

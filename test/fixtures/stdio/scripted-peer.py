@@ -13,6 +13,8 @@ Tools, all returning one text block:
   the last, then answers.
 - hold-notify {"ms": n}: as hold, and notifies the first stream before it
   answers.
+- deaf {"ms": n}: reads nothing for n milliseconds, and notifies the first
+  stream after one second; then answers.
 - flood-exit {"ms": n}: sends n notifications for the first stream and exits.
 Any other cancelled request is answered late. subscriptions/listen is
 acknowledged and never notified; with the argument "silent" it is not
@@ -110,6 +112,12 @@ for line in sys.stdin:
             time.sleep(params["arguments"]["ms"] / 1000)
             notify(opened[0])
             text(request["id"], "held")
+        elif name == "deaf":
+            time.sleep(1)
+            if opened:
+                notify(opened[0])
+            time.sleep(params["arguments"]["ms"] / 1000 - 1)
+            text(request["id"], "heard")
         elif name == "flood-exit":
             for _ in range(params["arguments"]["ms"]):
                 notify(opened[0])
