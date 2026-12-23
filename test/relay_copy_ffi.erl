@@ -3,10 +3,18 @@
 %% runs (messages sent and closures handed to new processes).
 -module(relay_copy_ffi).
 -export([flat_bytes/1, crossings/1, heap_bytes/0, linked_heap_bytes/0,
-         shared_bytes/0]).
+         shared_bytes/0, reductions/1]).
 
 flat_bytes(Term) ->
     erts_debug:flat_size(Term) * erlang:system_info(wordsize).
+
+%% The work of the calling process while Run() runs, in reductions. Unlike a
+%% time, it does not depend on the machine or its load.
+reductions(Run) ->
+    {reductions, Before} = process_info(self(), reductions),
+    _ = Run(),
+    {reductions, After} = process_info(self(), reductions),
+    After - Before.
 
 %% The calling process's live heap after a collection: what it holds that
 %% was copied in, as opposed to shared literals.

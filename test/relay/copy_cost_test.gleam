@@ -12,9 +12,11 @@ import gleam/string
 import json/blueprint/codec.{type Codec}
 import relay/client
 import relay/http
+import relay/internal/stdio_frames
 import relay/reducer
 import relay/runtime
 import relay/server
+import relay/test_codec
 import relay/testing
 import relay/tool
 
@@ -577,4 +579,60 @@ pub fn mist_handler_closure_is_small_test() {
   let assert Ok(handler) = http.handler(http.new(probe_server()))
   assert flat_bytes(http.mist_handler(handler)) <= 1024
   http.stop(handler)
+}
+
+// --- large messages in many chunks -------------------------------------------
+
+@external(erlang, "relay_copy_ffi", "reductions")
+fn reductions(run: fn() -> a) -> Int
+
+/// Four times the bytes cost about four times the work. Copying or scanning
+/// the bytes so far once for each chunk costs up to sixteen times.
+fn assert_linear(work: fn(Int) -> Int) -> Nil {
+  let small = work(1_310_720)
+  let large = work(5_242_880)
+  assert large * 2 < small * 11
+    as { int.to_string(small) <> " then " <> int.to_string(large) }
+  Nil
+}
+
+pub fn large_stdio_frame_costs_linear_work_test() {
+  let chunk = bit_array.from_string(string.repeat("x", 1024))
+  use bytes <- assert_linear
+  use <- reductions
+  list.repeat(chunk, bytes / 1024)
+  |> list.fold(stdio_frames.new_framer(bytes), fn(framer, chunk) {
+    stdio_frames.feed_framer(framer, chunk).0
+  })
+}
+
+pub fn large_http_answer_costs_linear_work_test() {
+  use bytes <- assert_linear
+  let answer = string.repeat("x", bytes)
+  let definition =
+    tool.define(
+      "large",
+      test_codec.property("name", codec.string()),
+      codec.string(),
+    )
+  let served = tool.handle(definition, fn(_) { Ok(answer) })
+  let assert Ok(listener) =
+    http.new(server.new([served]))
+    |> http.with_max_response_bytes(30_000_000)
+    |> http.start
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) =
+    config |> client.with_max_response_bytes(30_000_000) |> client.connect
+  let work =
+    reductions(fn() {
+      let assert Ok(client.Succeeded(found, _)) =
+        client.call(peer, definition, "a")
+      assert string.byte_size(found) == bytes
+    })
+  client.close(peer)
+  http.stop(listener)
+  work
 }
