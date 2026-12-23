@@ -36,6 +36,12 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Fixed
 
+- A message with a number that fits no float, such as `1e400`, is answered with
+  a parse error, and over HTTP with status 400. It used to stop a stdio server,
+  or a runtime fed through `runtime.send_frame`, with every call in progress.
+  Over HTTP it crashed only its own request. Arguments of a `tools/call` keep
+  such numbers, as before.
+
 - The HTTP server no longer answers a call with a progress notification and
   status 200. When a buffered call ends without its response, for example
   because the output exceeded `with_max_response_bytes`, the client now
