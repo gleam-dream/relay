@@ -781,7 +781,7 @@ fn fill_the_pipe(peer: client.Client, deaf_for: Int) -> Nil {
   let assert Error(client.TimedOut(client.MaybeSent)) =
     client.call(brief(), scripted("deaf"), deaf_for) |> reason_support.of
   let assert Error(client.TimedOut(client.MaybeSent)) =
-    client.call(brief(), large(), string.repeat("x", 300_000))
+    client.call(brief(), large(), string.repeat("x", 600_000))
     |> reason_support.of
   Nil
 }
@@ -807,7 +807,7 @@ pub fn request_behind_a_full_pipe_is_not_sent_test() {
   fill_the_pipe(peer, 1500)
   let assert Error(client.TimedOut(client.NotSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
-    |> client.call(large(), string.repeat("x", 300_000))
+    |> client.call(large(), string.repeat("x", 600_000))
     |> reason_support.of
   // The child reads again, and only the first large call reached it.
   assert answer(peer, "count") == "1"

@@ -12,7 +12,7 @@ groups() ->
 
 %% Whether any process of this group is left.
 alive(Group) ->
-    os:cmd("kill -0 -- -" ++ integer_to_list(Group) ++ " 2>/dev/null && echo yes") =/= "".
+    os:cmd("kill -0 -" ++ integer_to_list(Group) ++ " 2>/dev/null && echo yes") =/= "".
 
 %% Runs Function of the test module in a VM of its own.
 start_vm(Function) ->
