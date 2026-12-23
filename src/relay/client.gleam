@@ -1358,7 +1358,8 @@ type LineEnd {
 }
 
 // Appends chunks to `pending` until one completes a blank line, scanning
-// each chunk once, so a large event costs time linear in its size.
+// each chunk once, so a large event costs time linear in its size. The bit
+// array syntax matters: `bit_array.append` copies all of `pending` each time.
 fn read_to_blank_line(
   stream: body.Body,
   pending: BitArray,
@@ -1372,7 +1373,7 @@ fn read_to_blank_line(
     False ->
       case body.next(stream) {
         Ok(body.Chunk(chunk)) -> {
-          let pending = bit_array.append(pending, chunk)
+          let pending = <<pending:bits, chunk:bits>>
           let read = read + bit_array.byte_size(chunk)
           case blank_line(chunk, at) {
             Ok(Nil) -> Ok(#(pending, read))
@@ -1473,7 +1474,7 @@ fn next_event(
             Ok(Some(body.Chunk(chunk))) ->
               next_event(
                 stream,
-                bit_array.append(pending, chunk),
+                <<pending:bits, chunk:bits>>,
                 deadline,
                 limit,
                 call,

@@ -138,7 +138,7 @@ fn read_chunks(
     Ok(mist.Chunk(chunk, next)) ->
       case bit_array.byte_size(chunk) > remaining {
         True -> Error(TooLarge)
-        False -> read_chunks(next, limit, bit_array.append(body, chunk))
+        False -> read_chunks(next, limit, <<body:bits, chunk:bits>>)
       }
   }
 }

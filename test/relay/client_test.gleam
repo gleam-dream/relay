@@ -1329,7 +1329,6 @@ pub fn configured_large_structured_response_uses_client_parser_bound_test() {
   let assert Ok(config) = client.http(url_of(handler))
   let assert Ok(peer) =
     config
-    |> client.with_timeout(duration.seconds(15))
     |> client.with_max_response_bytes(30_000_000)
     |> client.connect
   let assert Ok(client.Succeeded(actual, _)) =

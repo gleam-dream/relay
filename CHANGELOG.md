@@ -71,6 +71,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Fixed
 
+- Large messages that arrive in many pieces no longer cost time that grows with
+  the square of their size. On one machine a structured answer of 10 MB took
+  3 s over HTTP and 9 s over stdio, and now takes 0.2 s. A stdio server and the
+  HTTP request reader gain too.
 - A message with a number that fits no float, such as `1e400`, is answered with
   a parse error, and over HTTP with status 400. It used to stop a stdio server,
   or a runtime fed through `runtime.send_frame`, with every call in progress.
