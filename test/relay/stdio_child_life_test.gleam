@@ -1,0 +1,132 @@
+//// What is left of a stdio child once its client is gone, seen by the
+//// operating system. Every test asks for the whole process group: the child,
+//// what the child started, and any helper of Relay.
+
+import gleam/erlang/atom.{type Atom}
+import gleam/erlang/port.{type Port}
+import gleam/erlang/process
+import gleam/json
+import gleam/list
+import gleam/option.{None}
+import gleam/string
+import gleam/time/duration
+import relay/client
+
+@external(erlang, "relay_child_life_ffi", "groups")
+fn groups() -> List(Int)
+
+@external(erlang, "relay_child_life_ffi", "alive")
+fn alive(group: Int) -> Bool
+
+@external(erlang, "relay_child_life_ffi", "start_vm")
+fn start_vm(function: String) -> Port
+
+@external(erlang, "relay_child_life_ffi", "vm_groups")
+fn vm_groups(vm: Port) -> List(Int)
+
+@external(erlang, "relay_child_life_ffi", "kill_vm")
+fn kill_vm(vm: Port) -> Nil
+
+@external(erlang, "relay_child_life_ffi", "tell_groups")
+fn tell_groups() -> Nil
+
+@external(erlang, "relay_ffi", "monotonic_time_ms")
+fn monotonic_ms() -> Int
+
+/// Never looks at its input.
+const hangs = "exec sleep 60"
+
+/// Obeys a request to stop, but the program it started does not.
+const grandchild = "sh -c 'trap \"\" TERM; exec sleep 60' & exec sleep 60"
+
+/// Leaves a program behind that ignores a request to stop and holds the output.
+const leaves = "sh -c 'trap \"\" TERM; exec sleep 60' & sleep 1"
+
+fn shell(script: String) -> client.Config {
+  client.stdio("/bin/sh", ["-c", script])
+}
+
+fn start(config: client.Config) -> #(client.Client, Int) {
+  let before = groups()
+  let assert Ok(peer) = client.connect(config)
+  let assert [group] =
+    list.filter(groups(), fn(id) { !list.contains(before, id) })
+  #(peer, group)
+}
+
+/// Starts this child and sends it a request that no pipe can hold.
+fn start_stuck(config: client.Config) -> #(client.Client, Int) {
+  let #(peer, group) = start(client.with_timeout(config, duration.seconds(30)))
+  let big = [#("big", json.string(string.repeat("x", 1_000_000)))]
+  let _ =
+    process.spawn_unlinked(fn() {
+      client.call_raw(peer, "tools/list", None, big)
+    })
+  #(peer, group)
+}
+
+fn close(peer: client.Client) -> Nil {
+  let started = monotonic_ms()
+  client.close(peer)
+  assert monotonic_ms() - started < 1000
+}
+
+fn seconds(count: Int, test_: fn() -> Nil) -> #(Atom, Int, fn() -> Nil) {
+  #(atom.create("timeout"), count, test_)
+}
+
+fn wait_until_gone(group: Int, tries: Int) -> Bool {
+  case alive(group), tries {
+    False, _ -> True
+    True, 0 -> False
+    True, _ -> {
+      process.sleep(200)
+      wait_until_gone(group, tries - 1)
+    }
+  }
+}
+
+/// All with the default limits, side by side, because each takes its time.
+pub fn nothing_outlives_its_client_test_() {
+  use <- seconds(90)
+  let #(hanging, hanging_group) = start(shell(hangs))
+  let #(parent, parent_group) = start(shell(grandchild))
+  let #(stuck, stuck_group) = start_stuck(shell(grandchild))
+  let vm = start_vm("hold_children")
+  let closed = [hanging_group, parent_group, stuck_group]
+  let orphans = vm_groups(vm)
+  assert list.length(orphans) == 2
+  let all = list.append(closed, orphans)
+  process.sleep(1000)
+  assert list.all(all, alive)
+
+  close(hanging)
+  close(parent)
+  close(stuck)
+  kill_vm(vm)
+  // A child has ten seconds to finish.
+  process.sleep(8000)
+  assert list.all(all, alive)
+  process.sleep(7000)
+  assert list.filter(all, alive) == []
+}
+
+/// Runs in a VM of its own, which is killed.
+pub fn hold_children() -> Nil {
+  let _ = start(shell(grandchild))
+  let _ = start_stuck(shell(grandchild))
+  // The request is on its way before anybody can end this VM.
+  process.sleep(500)
+  tell_groups()
+  process.sleep_forever()
+}
+
+pub fn a_child_that_exits_leaves_nothing_behind_test_() {
+  use <- seconds(30)
+  let #(peer, group) = start(shell(leaves))
+  assert alive(group)
+  assert wait_until_gone(group, 40)
+  let assert Error(error) = client.discover(peer)
+  let assert client.ConnectionClosed(client.NotSent) = client.reason(error)
+  client.close(peer)
+}
