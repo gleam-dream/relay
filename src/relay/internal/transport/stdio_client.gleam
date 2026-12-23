@@ -43,6 +43,9 @@ const max_abandoned = 256
 pub type Failure {
   /// No child is running: it never started or it exited earlier.
   NotRunning
+  /// The listen stream was acknowledged and is over: it was closed, or its
+  /// child or client is gone.
+  StreamEnded
   /// Too many calls are already waiting for the child.
   Busy(limit: Int)
   TimedOut
@@ -285,6 +288,7 @@ pub fn next_notification(
   case ask(client, id, limit, NextNotification(id, deadline, _)) {
     Ok(Some(frame)) -> within(frame, max_bytes) |> result.map(Some)
     Error(TimedOut) -> Ok(None)
+    Error(NotRunning) | Error(Exited) -> Error(StreamEnded)
     other -> other
   }
 }
@@ -366,7 +370,7 @@ fn handle_message(
     NextNotification(id, deadline, reply) ->
       case set.contains(state.open, id) {
         False -> {
-          process.send(reply, Error(NotRunning))
+          process.send(reply, Error(StreamEnded))
           actor.continue(state)
         }
         True -> {

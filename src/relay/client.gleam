@@ -1567,6 +1567,7 @@ fn stdio_peer(
 fn stdio_failure(failure: stdio_client.Failure, call: Correlation) -> Error {
   case failure {
     stdio_client.NotRunning -> Failed(ConnectionClosed(NotSent), call)
+    stdio_client.StreamEnded -> Failed(ConnectionClosed(Completed), call)
     stdio_client.Busy(limit) -> Failed(TooManyPendingCalls(limit), call)
     stdio_client.TimedOut -> Failed(TimedOut(MaybeSent), call)
     stdio_client.TimedOutUnsent -> Failed(TimedOut(NotSent), call)
