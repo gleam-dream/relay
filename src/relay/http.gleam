@@ -96,6 +96,7 @@ import gleam/result
 import gleam/set
 import gleam/string
 import gleam/time/duration.{type Duration}
+import json/blueprint/number
 import json/blueprint/value
 import mist
 import relay/authorization.{
@@ -2211,9 +2212,9 @@ fn valid_route_headers(
   method_matches && name_matches && version_matches
 }
 
-// A property whose schema declares `x-mcp-header` must arrive both in the
-// arguments and in the matching `Mcp-Param-<suffix>` header, with the same
-// value; base64 header values use the `=?base64?...?=` form.
+// Every property that declares `x-mcp-header`, at any depth of `properties`,
+// must arrive in the matching `Mcp-Param-<suffix>` header with the value it
+// has in the arguments. An absent or null value takes no header.
 fn valid_parameter_headers(
   request: Request(BitArray),
   srv: Server(context),
@@ -2228,52 +2229,74 @@ fn valid_parameter_headers(
       {
         Error(Nil) -> True
         Ok(declaration) ->
-          case declaration.input_schema {
-            value.Object(fields) ->
-              case list.key_find(fields, "properties") {
-                Ok(value.Object(properties)) ->
-                  list.all(properties, fn(property) {
-                    parameter_header_matches(request, property, arguments)
-                  })
-                _ -> True
-              }
-            _ -> True
-          }
+          parameter_headers_match(
+            request,
+            declaration.input_schema,
+            Some(arguments),
+          )
       }
     _, _, _ -> True
   }
 }
 
+fn parameter_headers_match(
+  request: Request(BitArray),
+  schema: value.Value,
+  argument: Option(value.Value),
+) -> Bool {
+  case member(Some(schema), "properties") {
+    Some(value.Object(properties)) ->
+      list.all(properties, fn(property) {
+        let #(name, schema) = property
+        let argument = member(argument, name)
+        parameter_header_matches(request, schema, argument)
+        && parameter_headers_match(request, schema, argument)
+      })
+    _ -> True
+  }
+}
+
 fn parameter_header_matches(
   request: Request(BitArray),
-  property: #(String, value.Value),
-  arguments: value.Value,
+  schema: value.Value,
+  argument: Option(value.Value),
 ) -> Bool {
-  let #(name, schema) = property
-  case schema {
-    value.Object(fields) ->
-      case list.key_find(fields, "x-mcp-header") {
-        Ok(value.String("")) -> False
-        Ok(value.String(suffix)) -> {
-          let argument = case arguments {
-            value.Object(members) -> list.key_find(members, name)
-            _ -> Error(Nil)
-          }
-          let header =
-            request.get_header(
-              request,
-              "mcp-param-" <> string.lowercase(suffix),
-            )
-          case argument, header {
-            Error(Nil), Error(Nil) -> True
-            Ok(value.String(expected)), Ok(raw) ->
-              header_value.decode(string.trim(raw)) == Ok(expected)
-            _, _ -> False
-          }
-        }
-        _ -> True
+  case member(Some(schema), "x-mcp-header") {
+    Some(value.String("")) -> False
+    Some(value.String(suffix)) -> {
+      let header =
+        request.get_header(request, "mcp-param-" <> string.lowercase(suffix))
+      case argument, header {
+        None, Error(Nil) | Some(value.Null), Error(Nil) -> True
+        Some(argument), Ok(raw) ->
+          header_value.decode(string.trim(raw))
+          |> result.map(carries(_, argument))
+          |> result.unwrap(False)
+        _, _ -> False
       }
+    }
     _ -> True
+  }
+}
+
+// Whether a decoded header value stands for this argument. Numbers are
+// compared by value, so `42.0` carries `42`.
+fn carries(header: String, argument: value.Value) -> Bool {
+  case argument {
+    value.String(text) -> header == text
+    value.Bool(True) -> header == "true"
+    value.Bool(False) -> header == "false"
+    value.Number(expected) ->
+      number.parse(header, number.default_limits()) == Ok(expected)
+    value.Null | value.Array(_) | value.Object(_) -> False
+  }
+}
+
+fn member(container: Option(value.Value), name: String) -> Option(value.Value) {
+  case container {
+    Some(value.Object(members)) ->
+      list.key_find(members, name) |> option.from_result
+    _ -> None
   }
 }
 
