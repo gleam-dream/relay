@@ -347,7 +347,7 @@ fn handle(
         Some(link) -> {
           let #(events, reader) = link.reader.read(input)
           State(..state, link: Some(Link(..link, reader: reader)))
-          |> receive_all(events)
+          |> list.fold(events, _, receive)
         }
       }
       |> actor.continue
@@ -473,17 +473,6 @@ fn reading(readers: List(Asker(News))) -> Phase {
   case readers {
     [] -> Unread([])
     [first, ..rest] -> Reading(first, rest)
-  }
-}
-
-// What a closed link still sent is not read.
-fn receive_all(
-  state: State(key, input),
-  events: List(Event(key)),
-) -> State(key, input) {
-  case events, state.link {
-    [event, ..events], Some(_) -> receive(state, event) |> receive_all(events)
-    _, _ -> state
   }
 }
 

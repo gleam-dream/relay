@@ -651,7 +651,7 @@ pub fn invalid_output_before_the_first_call_sends_nothing_test() {
       }
     })
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "echo starting; echo now; cat >/dev/null"])
+    client.stdio("/bin/sh", ["-c", "printf 'starting\\nnow\\n'; cat >/dev/null"])
     |> client.with_label("idle-output")
     |> client.connect
   let assert Ok(detail) = process.receive(rejected, 2000)
@@ -663,6 +663,36 @@ pub fn invalid_output_before_the_first_call_sends_nothing_test() {
   // The second bad line follows a connection that is already closed.
   let assert Error(Nil) = process.receive(rejected, 100)
   let assert Ok(Nil) = sinal.detach(attachment)
+  client.close(peer)
+}
+
+// Only the call that was sent may have had an effect.
+pub fn invalid_output_ends_a_waiting_call_as_not_sent_test() {
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "read line; sleep 1; echo oops; cat"])
+    |> client.connect
+  let reasons = process.new_subject()
+  let ask = fn() {
+    process.spawn(fn() {
+      client.discover(peer) |> reason_support.of |> process.send(reasons, _)
+    })
+  }
+  let _ = ask()
+  process.sleep(300)
+  let _ = ask()
+  let ended =
+    list.repeat(Nil, 2)
+    |> list.map(fn(_) {
+      let assert Ok(Error(reason)) = process.receive(reasons, 4000)
+      reason
+    })
+  assert list.contains(ended, client.ConnectionClosed(client.NotSent))
+  assert list.any(ended, fn(reason) {
+    case reason {
+      client.MalformedResponse(_) -> True
+      _ -> False
+    }
+  })
   client.close(peer)
 }
 
