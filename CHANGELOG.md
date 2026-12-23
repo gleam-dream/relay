@@ -64,8 +64,9 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   used to fail after 30 seconds with an internal error, whatever the timeout.
 - **A stdio call that times out no longer closes the child.** Only that call
   ends, and the server is told, as with a cancelled call. The same holds for a
-  listen that times out before its acknowledgement. A child that hangs stays
-  until you call `client.close`; until then each call waits out its own timeout.
+  listen that times out before its acknowledgement. A child that hangs
+  stays running, and each call waits out its own timeout. `client.close` closes
+  the child's pipes but does not kill it.
 - A call or listen whose view was already cancelled, or whose deadline had
   passed, starts nothing on any transport and reports `NotSent`. In process it
   used to start the handler.
@@ -77,6 +78,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - Notifications that arrive late for a closed stdio stream are dropped. They
   could overflow the buffers and end the connection.
 - A server at its exchange limit still accepts `notifications/cancelled`.
-- The HTTP server reads `Host` with the parser it uses for `Origin`. It refuses
-  text after a bracketed address, such as `[::1].evil.example`, a port outside 0
-  to 65535, and an IPv6 address without brackets.
+- A handler mounted with `http.handle` reads `Host` with the parser it uses for
+  `Origin`. It refuses text after a bracketed address, such as
+  `[::1].evil.example`, a bracketed name, such as `[localhost]`, a port outside 0
+  to 65535, and an IPv6 address without brackets. A listener started with
+  `http.start` still checks only the part of `Host` before its first colon.
