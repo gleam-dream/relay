@@ -343,8 +343,19 @@ pub fn with_required_client_capabilities_refuses_undeclared_clients_test() {
 pub fn schema_override_changes_discovery_but_codec_still_validates_test() {
   let override =
     value.Object([
+      #(
+        "properties",
+        value.Object([
+          #(
+            "input",
+            value.Object([
+              #("type", value.String("string")),
+              #("x-mcp-header", value.String("Trace")),
+            ]),
+          ),
+        ]),
+      ),
       #("type", value.String("object")),
-      #("x-mcp-header", value.String("X-Trace")),
     ])
   let definition =
     tool.define("overridden", text_input("input"), codec.string())
