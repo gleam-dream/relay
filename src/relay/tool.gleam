@@ -428,7 +428,9 @@ pub fn with_input_schema(
 ///
 /// Panics when MCP does not allow the header: there is no such property, it is
 /// not a string, integer or boolean, the name is not an HTTP header name, or
-/// another property uses that name.
+/// another property uses that name. Panics too when the property takes its type
+/// from a `$ref`, which is not followed. An invalid annotation that the schema
+/// already holds is reported against this header.
 ///
 /// ```gleam
 /// tool.define("query", input, output)

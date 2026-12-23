@@ -44,7 +44,8 @@ pub fn is_named(parameter: Parameter) -> Bool {
 }
 
 /// This input schema with `x-mcp-header` set on the property that `path` names
-/// from the root. Fails when there is no such property, and as `check` does.
+/// from the root. Fails when there is no such property, when its type is behind
+/// a `$ref`, and as `check` does.
 pub fn annotate(
   schema: Value,
   path: List(String),
@@ -52,29 +53,44 @@ pub fn annotate(
 ) -> Result(Value, String) {
   use annotated <- result.try(
     at_property(schema, path, fn(property) {
-      list.key_set(property, "x-mcp-header", value.String(header))
-    })
-    |> result.replace_error("on a property that the input schema does not have"),
+      case is_reference(value.Object(property)) {
+        True -> Error("on a property whose type is behind a $ref")
+        False ->
+          Ok(list.key_set(property, "x-mcp-header", value.String(header)))
+      }
+    }),
   )
   check(annotated) |> result.replace(annotated)
 }
+
+// Whether a schema, or one of its alternatives, takes its type from elsewhere.
+fn is_reference(schema: Value) -> Bool {
+  member(Some(schema), "$ref") != None
+  || ["anyOf", "oneOf", "allOf"]
+  |> list.flat_map(schemas_of(schema, _))
+  |> list.any(is_reference)
+}
+
+const missing = "on a property that the input schema does not have"
 
 // Changes the members of the property schema that `path` names.
 fn at_property(
   schema: Value,
   path: List(String),
-  change: fn(List(#(String, Value))) -> List(#(String, Value)),
-) -> Result(Value, Nil) {
+  change: fn(List(#(String, Value))) -> Result(List(#(String, Value)), String),
+) -> Result(Value, String) {
   case schema, path {
     value.Object(members), [name, ..rest] -> {
       use properties <- result.try(case list.key_find(members, "properties") {
         Ok(value.Object(properties)) -> Ok(properties)
-        _ -> Error(Nil)
+        _ -> Error(missing)
       })
-      use property <- result.try(list.key_find(properties, name))
+      use property <- result.try(
+        list.key_find(properties, name) |> result.replace_error(missing),
+      )
       use changed <- result.map(case rest, property {
-        [], value.Object(members) -> Ok(value.Object(change(members)))
-        [], _ -> Error(Nil)
+        [], value.Object(members) -> change(members) |> result.map(value.Object)
+        [], _ -> Error(missing)
         _, _ -> at_property(property, rest, change)
       })
       list.key_set(properties, name, changed)
@@ -82,7 +98,7 @@ fn at_property(
       |> list.key_set(members, "properties", _)
       |> value.Object
     }
-    _, _ -> Error(Nil)
+    _, _ -> Error(missing)
   }
 }
 
