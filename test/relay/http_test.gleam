@@ -300,6 +300,12 @@ pub fn streamable_http_loopback_test() {
     Ok("application/json"),
   )
 
+  // A number outside the range of a float is a malformed body.
+  let assert Ok(#(400, _, _)) =
+    local_request(port, "post", headers("server/discover", "application/json"), <<
+      "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"x\":1e400}":utf8,
+    >>)
+
   // The routing headers must match the body.
   let assert Ok(#(400, _, _)) =
     local_request(port, "post", headers("tools/list", "application/json"), body)
