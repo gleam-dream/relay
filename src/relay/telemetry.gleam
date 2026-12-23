@@ -252,6 +252,12 @@ pub type ClientCallMeta {
   )
 }
 
+/// Metadata of `[relay, client, output_rejected]`. `detail` is a fixed text of
+/// Relay's; it repeats nothing the child wrote.
+pub type ClientOutputRejectedMeta {
+  ClientOutputRejectedMeta(detail: String, client: Option(String))
+}
+
 // --- fields ------------------------------------------------------------------
 
 fn listener() -> Fields(Option(String)) {
@@ -657,4 +663,21 @@ pub fn client_call_event() -> Event(ClientCallMeasurements, ClientCallMeta) {
     ))
   }
   sinal.event(["relay", "client", "call"], measurements, meta)
+}
+
+/// `[relay, client, output_rejected]`: a stdio child wrote something that is
+/// not MCP, and the client closed the connection. A call in flight also reports
+/// the reason; without one, this event is the only place that names it.
+pub fn client_output_rejected_event() -> Event(Nil, ClientOutputRejectedMeta) {
+  let meta = {
+    use detail <- fields.include(fields.string("detail"), get: fn(m) {
+      m.detail
+    })
+    use client <- fields.include(
+      fields.optional(fields.string("client")),
+      get: fn(m) { m.client },
+    )
+    fields.success(ClientOutputRejectedMeta(detail:, client:))
+  }
+  sinal.event(["relay", "client", "output_rejected"], fields.empty(), meta)
 }

@@ -5,24 +5,34 @@
 import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/result
+import gleam/string
 import gleam/time/duration
 import http_gun/cancellation
 import http_gun/deadline
 import json/blueprint/codec.{type Codec}
 import relay/client
 import relay/content
+import relay/internal/transport/stdio_client
 import relay/reason_support
 import relay/subscriptions
+import relay/telemetry
 import relay/tool
+import sinal
 
 @external(erlang, "relay_ffi", "monotonic_time_ms")
 fn monotonic_ms() -> Int
 
+@external(erlang, "relay_ffi", "mailbox_size")
+fn mailbox_size(pid: process.Pid) -> Int
+
 // The live heap of the child owner, the one process a connection links.
 @external(erlang, "relay_copy_ffi", "linked_heap_bytes")
 fn linked_heap_bytes() -> Int
+
+@external(erlang, "erlang", "processes")
+fn processes() -> List(process.Pid)
 
 fn milliseconds() -> Codec(Int) {
   use value <- codec.field("ms", codec.int(), get: fn(value) { value })
@@ -504,6 +514,88 @@ pub fn cancelled_queued_requests_are_never_written_however_many_test() {
   client.close(peer)
 }
 
+// --- one owner for calls and streams -----------------------------------------
+
+fn connect_with(argument: String) -> client.Client {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", argument])
+    |> client.connect
+  peer
+}
+
+fn listen(peer: client.Client) -> client.Subscription {
+  let assert Ok(subscription) =
+    client.listen(peer, [
+      subscriptions.ToolsListChanged,
+      subscriptions.PromptsListChanged,
+    ])
+  subscription
+}
+
+fn ask(peer: client.Client, name: String, argument: Int) -> String {
+  let assert Ok(client.Succeeded(blocks, _)) =
+    client.call(peer, scripted(name), argument)
+  content.text_of(blocks)
+}
+
+// Reads what is buffered: how many notifications, and what came after them.
+fn drain(
+  subscription: client.Subscription,
+  read: Int,
+) -> #(Int, Result(Nil, client.Reason)) {
+  case client.next_notification(subscription, duration.milliseconds(100)) {
+    Ok(Some(_)) -> drain(subscription, read + 1)
+    Ok(None) -> #(read, Ok(Nil))
+    Error(error) -> #(read, Error(client.reason(error)))
+  }
+}
+
+pub fn stream_keeps_256_unread_notifications_test() {
+  let peer = connect()
+  let first = listen(peer)
+  let last = listen(peer)
+  assert ask(peer, "flood", 256) == "flooded"
+  assert drain(first, 0) == #(256, Ok(Nil))
+  assert drain(last, 0) == #(1, Ok(Nil))
+  client.close(peer)
+}
+
+pub fn stream_past_its_bound_ends_alone_test() {
+  let peer = connect()
+  let first = listen(peer)
+  let last = listen(peer)
+  assert ask(peer, "flood", 600) == "flooded"
+  let assert #(256, Error(client.MalformedResponse(detail))) = drain(first, 0)
+  assert string.contains(detail, "256")
+  assert next_reason(first) == client.ConnectionClosed(client.Completed)
+  // The other stream and the calls go on, and the child was told once.
+  assert drain(last, 0) == #(1, Ok(Nil))
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn unread_notifications_survive_the_child_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+    client.call(peer, scripted("flood-exit"), 3) |> reason_support.of
+  assert drain(stream, 0)
+    == #(3, Error(client.ConnectionClosed(client.Completed)))
+  client.close(peer)
+}
+
+pub fn frames_that_name_no_exchange_are_dropped_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", [
+      "-c",
+      "import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    for _ in range(300):\n        print(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'}), flush=True)\n    for i in ['stray', r['id']]:\n        print(json.dumps({'jsonrpc': '2.0', 'id': i, 'result': {'resultType': 'complete', 'content': [{'type': 'text', 'text': i}]}}), flush=True)\n",
+    ])
+    |> client.connect
+  assert answer(peer, "first") != "stray"
+  assert answer(peer, "second") != "stray"
+  client.close(peer)
+}
+
 pub fn timed_out_call_ends_only_itself_test() {
   let peer = connect()
   assert answer(peer, "count") == "0"
@@ -516,14 +608,351 @@ pub fn timed_out_call_ends_only_itself_test() {
 }
 
 pub fn timed_out_listen_ends_only_itself_test() {
-  let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
-    |> client.connect
+  let peer = connect_with("silent")
   let assert Error(client.TimedOut(client.MaybeSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])
     |> reason_support.of
   assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn notification_after_a_wait_ran_out_is_kept_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  let held = process.new_subject()
+  let _ =
+    process.spawn(fn() { process.send(held, ask(peer, "hold-notify", 1500)) })
+  process.sleep(100)
+  let started = monotonic_ms()
+  let assert Ok(None) =
+    client.next_notification(stream, duration.milliseconds(100))
+  // A call in flight does not delay the end of the wait.
+  assert monotonic_ms() - started < 1000
+  let assert Ok("held") = process.receive(held, 4000)
+  assert drain(stream, 0) == #(1, Ok(Nil))
+  client.close(peer)
+}
+
+pub fn refused_listen_reports_the_servers_error_test() {
+  let peer = connect_with("refuse")
+  let assert Error(client.RpcError(-32_601, "no streams here", _)) =
+    client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+// Nothing is sent to a child whose output cannot be trusted, and the calls say
+// so. The reason is an event, because no call was there to receive it.
+pub fn invalid_output_before_the_first_call_sends_nothing_test() {
+  let rejected = process.new_subject()
+  let attachment =
+    sinal.observe(telemetry.client_output_rejected_event(), fn(_, meta) {
+      case meta.client == Some("idle-output") {
+        True -> process.send(rejected, meta.detail)
+        False -> Nil
+      }
+    })
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "printf 'starting\\nnow\\n'; cat >/dev/null"])
+    |> client.with_label("idle-output")
+    |> client.connect
+  let assert Ok(detail) = process.receive(rejected, 2000)
+  assert string.contains(detail, "JSON")
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.discover(peer) |> reason_support.of
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.discover(peer) |> reason_support.of
+  // The second bad line follows a connection that is already closed.
+  let assert Error(Nil) = process.receive(rejected, 100)
+  let assert Ok(Nil) = sinal.detach(attachment)
+  client.close(peer)
+}
+
+// Only the call that was sent may have had an effect.
+pub fn invalid_output_ends_a_waiting_call_as_not_sent_test() {
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "read line; sleep 1; echo oops; cat"])
+    |> client.connect
+  let reasons = process.new_subject()
+  let ask = fn() {
+    process.spawn(fn() {
+      client.discover(peer) |> reason_support.of |> process.send(reasons, _)
+    })
+  }
+  let _ = ask()
+  process.sleep(300)
+  let _ = ask()
+  let ended =
+    list.repeat(Nil, 2)
+    |> list.map(fn(_) {
+      let assert Ok(Error(reason)) = process.receive(reasons, 4000)
+      reason
+    })
+  assert list.contains(ended, client.ConnectionClosed(client.NotSent))
+  assert list.any(ended, fn(reason) {
+    case reason {
+      client.MalformedResponse(_) -> True
+      _ -> False
+    }
+  })
+  client.close(peer)
+}
+
+// Observers are application code, and run apart from the owner.
+pub fn slow_observer_of_rejected_output_holds_nobody_test() {
+  let entered = process.new_subject()
+  let attachment =
+    sinal.observe(telemetry.client_output_rejected_event(), fn(_, meta) {
+      case meta.client == Some("slow-observer") {
+        True -> {
+          process.send(entered, Nil)
+          process.sleep(1500)
+        }
+        False -> Nil
+      }
+    })
+  let assert Ok(peer) =
+    client.stdio("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
+    |> client.with_label("slow-observer")
+    |> client.connect
+  let assert Ok(Nil) = process.receive(entered, 2000)
+  let started = monotonic_ms()
+  let assert Error(client.ConnectionClosed(client.NotSent)) =
+    client.discover(peer) |> reason_support.of
+  client.close(peer)
+  assert monotonic_ms() - started < 1000
+  let assert Ok(Nil) = sinal.detach(attachment)
+}
+
+pub fn stream_closed_during_a_read_reports_its_end_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      client.close_subscription(stream)
+    })
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(stream, duration.seconds(3)) |> reason_support.of
+  assert answer(peer, "cancels") == "1"
+  client.close(peer)
+}
+
+pub fn client_closed_during_a_read_reports_the_end_of_the_stream_test() {
+  let peer = connect()
+  let assert Ok(stream) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let _ =
+    process.spawn(fn() {
+      process.sleep(200)
+      client.close(peer)
+    })
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(stream, duration.seconds(3)) |> reason_support.of
+}
+
+// Closing an old stream again must not make the client forget a call that was
+// cancelled and not answered: its late answer would then close the child.
+pub fn streams_closed_again_do_not_displace_a_cancelled_call_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    |> client.connect
+  let streams =
+    list.repeat(Nil, 512)
+    |> list.map(fn(_) {
+      let assert Ok(stream) =
+        client.listen(peer, [subscriptions.ToolsListChanged])
+      client.close_subscription(stream)
+      stream
+    })
+  cancel_a_call(peer, "keep", 200)
+  list.each(streams, client.close_subscription)
+  assert answer(peer, "flush") == "flushed"
+  assert answer(peer, "count") == "0"
+  client.close(peer)
+}
+
+// Gives the child a call during which it reads nothing, and one that is larger
+// than the pipe. Both time out, and the child is told of both.
+fn fill_the_pipe(peer: client.Client, deaf_for: Int) -> Nil {
+  let brief = fn() {
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+  }
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(brief(), scripted("deaf"), deaf_for) |> reason_support.of
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(brief(), large(), string.repeat("x", 300_000))
+    |> reason_support.of
+  Nil
+}
+
+fn large() -> tool.Definition(String, List(content.ContentBlock)) {
+  tool.define_content("mutate", {
+    use text <- codec.field("text", codec.string(), get: fn(text) { text })
+    codec.success(text)
+  })
+}
+
+pub fn full_pipe_does_not_hold_what_the_child_sends_test() {
+  let peer = connect()
+  let stream = listen(peer)
+  fill_the_pipe(peer, 3000)
+  let assert Ok(Some(_)) =
+    client.next_notification(stream, duration.milliseconds(1500))
+  client.close(peer)
+}
+
+pub fn request_behind_a_full_pipe_is_not_sent_test() {
+  let peer = connect()
+  fill_the_pipe(peer, 1500)
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+    |> client.call(large(), string.repeat("x", 300_000))
+    |> reason_support.of
+  // The child reads again, and only the first large call reached it.
+  assert answer(peer, "count") == "1"
+  client.close(peer)
+}
+
+/// The write that a child never took ends with its connection, so it holds no
+/// later call.
+pub fn connection_lost_with_a_full_pipe_fails_later_calls_at_once_test() {
+  list.each(
+    ["sleep 1", "sleep 1; echo garbage; exec cat >/dev/null"],
+    fn(script) {
+      let assert Ok(peer) =
+        client.stdio("/bin/sh", ["-c", script]) |> client.connect
+      let call = fn(size) {
+        client.with_deadline(peer, deadline.after(duration.seconds(3)))
+        |> client.call(large(), string.repeat("x", size))
+        |> reason_support.of
+      }
+      let assert Error(lost) = call(600_000)
+      assert case lost {
+        client.ConnectionClosed(client.MaybeSent)
+        | client.MalformedResponse(..) -> True
+        _ -> False
+      }
+        as string.inspect(lost)
+      assert call(1) == Error(client.ConnectionClosed(client.NotSent))
+      client.close(peer)
+    },
+  )
+}
+
+pub fn close_leaves_no_process_behind_a_full_pipe_test() {
+  let before = list.length(processes())
+  let peer = connect()
+  fill_the_pipe(peer, 3000)
+  client.close(peer)
+  process.sleep(300)
+  assert list.length(processes()) <= before
+}
+
+pub fn unread_stream_ends_at_its_deadline_test() {
+  let peer = connect()
+  let assert Ok(stream) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+  process.sleep(500)
+  // The child is told although nobody reads.
+  assert answer(peer, "cancels") == "1"
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.next_notification(stream, duration.milliseconds(100))
+    |> reason_support.of
+  client.close(peer)
+}
+
+pub fn waiting_listens_are_bounded_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.with_max_pending_calls(1)
+    |> client.connect
+  let held = hold_the_child(peer)
+  let results = process.new_subject()
+  list.repeat(Nil, 4)
+  |> list.each(fn(_) {
+    process.spawn(fn() {
+      client.listen(peer, [subscriptions.ToolsListChanged])
+      |> result.map(fn(_) { Nil })
+      |> result.map_error(client.reason)
+      |> process.send(results, _)
+    })
+  })
+  let ended =
+    list.repeat(Nil, 4)
+    |> list.map(fn(_) {
+      let assert Ok(ended) = process.receive(results, 4000)
+      ended
+    })
+  assert list.count(ended, fn(outcome) { outcome == Ok(Nil) }) == 1
+  assert list.count(ended, fn(outcome) {
+      outcome == Error(client.TooManyPendingCalls(1))
+    })
+    == 3
+  let assert Ok(True) = process.receive(held, 4000)
+  client.close(peer)
+}
+
+pub fn connecting_ends_at_its_timeout_test() {
+  let before = mailbox_size(process.self())
+  let started = monotonic_ms()
+  let assert Error(Nil) =
+    stdio_client.connect(
+      fn() {
+        process.sleep(1500)
+        stdio_client.Command("/bin/cat", [], [])
+      },
+      timeout_ms: 100,
+      max_frame_bytes: 1000,
+      max_pending: 1,
+      rejected: fn(_) { Nil },
+    )
+  assert monotonic_ms() - started < 1000
+  process.sleep(1600)
+  assert mailbox_size(process.self()) == before
+}
+
+// One call in flight, one waiting, and the others refused, also when they all
+// arrive at once.
+pub fn pending_limit_counts_calls_test() {
+  let assert Ok(peer) =
+    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.with_max_pending_calls(1)
+    |> client.connect
+  let results = process.new_subject()
+  list.repeat(Nil, 6)
+  |> list.each(fn(_) {
+    process.spawn(fn() {
+      client.call(peer, scripted("hold"), 200)
+      |> result.is_ok
+      |> process.send(results, _)
+    })
+  })
+  let done =
+    list.repeat(Nil, 6)
+    |> list.map(fn(_) {
+      let assert Ok(done) = process.receive(results, 4000)
+      done
+    })
+  assert list.count(done, fn(ok) { ok }) == 2
+  client.close(peer)
+}
+
+pub fn waiting_call_goes_on_when_the_one_before_it_times_out_test() {
+  let peer = connect()
+  let ended = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      client.with_deadline(peer, deadline.after(duration.milliseconds(500)))
+      |> client.call(scripted("keep"), 0)
+      |> reason_support.of
+      |> process.send(ended, _)
+    })
+  process.sleep(100)
+  assert answer(peer, "cancels") == "1"
+  let assert Ok(Error(client.TimedOut(client.MaybeSent))) =
+    process.receive(ended, 1000)
   client.close(peer)
 }
 

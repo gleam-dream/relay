@@ -235,6 +235,9 @@ fn connect_url(url: String) -> client.Client {
   peer
 }
 
+@external(erlang, "relay_ffi", "mailbox_size")
+fn mailbox_size(pid: process.Pid) -> Int
+
 fn runner_config() -> client.Config {
   client.stdio("./test/fixtures/stdio/relay-stdio", [])
 }
@@ -639,6 +642,28 @@ pub fn in_process_work_that_already_ended_starts_no_handler_test() {
   client.close(peer)
 }
 
+// Nothing listens on this port, so a request that was tried would fail to
+// connect instead.
+pub fn http_work_that_already_ended_is_not_sent_test() {
+  let assert Ok(config) = client.http("http://127.0.0.1:1/mcp")
+  let assert Ok(peer) = client.connect(config)
+  let wanted = [subscriptions.ToolsListChanged]
+  let expired =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.call(expired, echo_definition(), "expired") |> reason_support.of
+  let assert Error(client.TimedOut(client.NotSent)) =
+    client.listen(expired, wanted) |> reason_support.of
+  use token <- cancellation.with_token
+  cancellation.cancel(token)
+  let cancelled = client.with_cancellation(peer, token)
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.call(cancelled, echo_definition(), "cancelled") |> reason_support.of
+  let assert Error(client.Cancelled(client.NotSent)) =
+    client.listen(cancelled, wanted) |> reason_support.of
+  client.close(peer)
+}
+
 pub fn in_process_overload_is_too_many_pending_calls_test() {
   let peer = testing.connect(server.new([]), Nil)
   let listen = fn() { client.listen(peer, [subscriptions.ToolsListChanged]) }
@@ -647,6 +672,42 @@ pub fn in_process_overload_is_too_many_pending_calls_test() {
   let assert Error(error) = listen()
   let assert client.TooManyPendingCalls(100) = client.reason(error)
   assert client.kind(error) == client.Overloaded
+  client.close(peer)
+}
+
+// The access policy runs in the server. While it is busy the client still ends
+// a read, a call and a listen on time.
+pub fn in_process_slow_access_policy_holds_nobody_else_test() {
+  let entered = process.new_subject()
+  let slow =
+    server.new([echo_definition() |> tool.handle(Ok)])
+    |> server.with_tool_access(
+      visible: fn(_, _) {
+        process.send(entered, Nil)
+        process.sleep(1500)
+        True
+      },
+      callable: fn(_, _) { True },
+    )
+  let peer = testing.connect(slow, Nil)
+  let assert Ok(stream) = client.listen(peer, [subscriptions.ToolsListChanged])
+  let slow_call = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      client.call(peer, echo_definition(), "Ada")
+      |> result.is_ok
+      |> process.send(slow_call, _)
+    })
+  let assert Ok(Nil) = process.receive(entered, 1000)
+  let started = monotonic_ms()
+  let assert Ok(None) =
+    client.next_notification(stream, duration.milliseconds(100))
+  let short =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.call(short, echo_definition(), "late") |> reason_support.of
+  assert monotonic_ms() - started < 1000
+  let assert Ok(True) = process.receive(slow_call, 5000)
   client.close(peer)
 }
 
@@ -718,6 +779,35 @@ pub fn in_process_listen_ends_when_its_view_is_cancelled_test() {
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500
+  client.close(peer)
+}
+
+pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
+  let observed = process.new_subject()
+  let peer = testing.connect(local_server(observed), Nil)
+  let before = mailbox_size(process.self())
+  list.repeat(Nil, 100)
+  |> list.each(fn(_) {
+    let assert Ok(_) = client.call(peer, echo_definition(), "Ada")
+  })
+  let assert Error(client.TimedOut(client.MaybeSent)) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(100)))
+    |> client.call(slow_definition(), "late")
+    |> reason_support.of
+  let assert Ok("cancelled") = process.receive(observed, 1000)
+  process.sleep(100)
+  assert mailbox_size(process.self()) == before
+  client.close(peer)
+}
+
+pub fn in_process_closed_stream_reports_its_end_test() {
+  let peer = testing.connect(server.new([]), Nil)
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  client.close_subscription(subscription)
+  let assert Error(client.ConnectionClosed(client.Completed)) =
+    client.next_notification(subscription, duration.milliseconds(200))
+    |> reason_support.of
   client.close(peer)
 }
 
@@ -2004,18 +2094,6 @@ pub fn stdio_client_redacts_its_command_test() {
   client.close(peer)
 }
 
-pub fn stdio_client_rejects_unrelated_responses_test() {
-  let assert Ok(peer) =
-    client.stdio("/bin/sh", [
-      "-c",
-      "IFS= read -r request; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"file:///ignored\"}}'; printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":\"wrong-id\",\"result\":{}}'",
-    ])
-    |> client.connect
-  let assert Error(client.MalformedResponse(_)) =
-    client.discover(peer) |> reason_support.of
-  client.close(peer)
-}
-
 pub fn stdio_client_subscriptions_retain_ack_and_notifications_test() {
   let assert Ok(peer) =
     client.stdio("./test/fixtures/stdio/subscription-peer", [])
@@ -2114,17 +2192,6 @@ pub fn stdio_subscription_is_ordered_cancellable_and_timeout_safe_test() {
   let assert Error(_) =
     client.next_notification(second, duration.milliseconds(100))
   client.close_subscription(first)
-  client.close(peer)
-}
-
-pub fn stdio_frame_overflow_closes_the_owned_child_test() {
-  let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/overflow-peer", [])
-    |> client.connect
-  let assert Error(client.MalformedResponse(_)) =
-    client.discover(peer) |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
-    client.discover(peer) |> reason_support.of
   client.close(peer)
 }
 
