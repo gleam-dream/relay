@@ -16,6 +16,7 @@
 //// print a function reference instead of the executable and its arguments.
 
 import gleam/bit_array
+import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid, type Subject}
@@ -24,7 +25,6 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
-import gleam/set.{type Set}
 import http_gun/cancellation.{type Token}
 import relay/internal/stdio_frames.{
   type Framer, Frame, FrameOversized, InvalidTrailingBytes, feed_framer,
@@ -110,11 +110,15 @@ type State {
     framer: Framer,
     frames: List(BitArray),
     notifications: List(BitArray),
-    /// Ids of the listen streams that were written and not closed.
-    open: Set(String),
+    /// The listen streams that were written and not closed, by id, each with
+    /// the monitor of its caller.
+    open: Dict(String, process.Monitor),
     /// Ids whose caller gave up, newest first, at most `max_abandoned`.
     abandoned: List(String),
     subject: Subject(Message),
+    /// Messages for the owner. The exit of an open stream's caller arrives
+    /// here as that caller's `GiveUp`.
+    mailbox: process.Selector(Message),
     max_frame_bytes: Int,
   )
 }
@@ -159,17 +163,20 @@ pub fn connect(
 ) -> Result(Client, Nil) {
   let started =
     actor.new_with_initialiser(5000, fn(subject) {
+      let mailbox = process.new_selector() |> process.select(subject)
       State(
         port: None,
         framer: new_framer(max_frame_bytes),
         frames: [],
         notifications: [],
-        open: set.new(),
+        open: dict.new(),
         abandoned: [],
         subject: subject,
+        mailbox: mailbox,
         max_frame_bytes: max_frame_bytes,
       )
       |> actor.initialised
+      |> actor.selecting(mailbox)
       |> actor.returning(subject)
       |> Ok
     })
@@ -329,11 +336,11 @@ fn handle_message(
       case start_port(executable, args, environment, state.subject) {
         Error(_) -> {
           process.send(reply, Error(Nil))
-          actor.continue(state)
+          proceed(state)
         }
         Ok(port) -> {
           process.send(reply, Ok(Nil))
-          actor.continue(State(..state, port: Some(port)))
+          proceed(State(..state, port: Some(port)))
         }
       }
     }
@@ -341,7 +348,7 @@ fn handle_message(
       case admit(state, id, deadline, reply) {
         Error(failure) -> {
           process.send(reply, Error(failure))
-          actor.continue(state)
+          proceed(state)
         }
         Ok(#(port, caller)) ->
           settle(
@@ -354,24 +361,24 @@ fn handle_message(
       case admit(state, id, deadline, reply) {
         Error(failure) -> {
           process.send(reply, Error(failure))
-          actor.continue(state)
+          proceed(state)
         }
-        Ok(#(port, _)) -> {
+        Ok(#(port, caller)) -> {
           // Recorded before the child can notify it.
-          let state = State(..state, open: set.insert(state.open, id))
+          let state = open_stream(state, id, caller)
           send_command(port, bit_array.append(bytes, <<"\n">>))
           settle(
             state,
-            await_notification(state, deadline, id, [], mailbox(state)),
+            await_notification(state, deadline, id, [], state.mailbox),
             reply_to(reply),
           )
         }
       }
     NextNotification(id, deadline, reply) ->
-      case set.contains(state.open, id) {
+      case dict.has_key(state.open, id) {
         False -> {
           process.send(reply, Error(StreamEnded))
-          actor.continue(state)
+          proceed(state)
         }
         True -> {
           // A listener that exits stops its wait, like a wait that ran out.
@@ -380,7 +387,7 @@ fn handle_message(
               let monitor = process.monitor(listener)
               #(watching(state, monitor), Some(monitor))
             }
-            Error(Nil) -> #(mailbox(state), None)
+            Error(Nil) -> #(state.mailbox, None)
           }
           let outcome = await_notification(state, deadline, id, [], selector)
           option.map(monitor, process.demonitor_process)
@@ -405,17 +412,16 @@ fn handle_message(
           }
         }
       }
-    GiveUp(id) -> actor.continue(give_up(state, id))
+    GiveUp(id) -> proceed(give_up(state, id))
     // The monitor of a finished exchange; nothing is in progress.
-    CallerDown -> actor.continue(state)
+    CallerDown -> proceed(state)
     ClientPortMessage(PortData(chunk)) ->
       case collect(state, chunk) {
-        Ok(state) -> actor.continue(state)
+        Ok(state) -> proceed(state)
         // The child still runs and so do its streams.
-        Error(_) -> actor.continue(State(..reset(state), open: state.open))
+        Error(_) -> proceed(clear(state))
       }
-    ClientPortMessage(PortExit(_)) ->
-      actor.continue(reset(State(..state, port: None)))
+    ClientPortMessage(PortExit(_)) -> proceed(reset(State(..state, port: None)))
     CloseClient(reply) -> {
       close_port(state.port)
       process.send(reply, Nil)
@@ -465,7 +471,7 @@ fn requeue(state: State, queued: List(Message)) -> actor.Next(State, Message) {
   list.each(list.reverse(queued), fn(message) {
     process.send(state.subject, message)
   })
-  actor.continue(state)
+  proceed(state)
 }
 
 fn reject_queued(queued: List(Message)) -> Nil {
@@ -528,15 +534,11 @@ fn exchange(
   outcome
 }
 
-fn mailbox(state: State) -> process.Selector(Message) {
-  process.new_selector() |> process.select(state.subject)
-}
-
 fn watching(
   state: State,
   monitor: process.Monitor,
 ) -> process.Selector(Message) {
-  mailbox(state)
+  state.mailbox
   |> process.select_specific_monitor(monitor, fn(_) { CallerDown })
 }
 
@@ -561,10 +563,40 @@ fn take_request(
   }
 }
 
+fn proceed(state: State) -> actor.Next(State, Message) {
+  actor.continue(state) |> actor.with_selector(state.mailbox)
+}
+
+fn open_stream(state: State, id: String, caller: Pid) -> State {
+  let monitor = process.monitor(caller)
+  State(
+    ..state,
+    open: dict.insert(state.open, id, monitor),
+    mailbox: process.select_specific_monitor(state.mailbox, monitor, fn(_) {
+      GiveUp(id)
+    }),
+  )
+}
+
+// Forgets an open stream; the child is not told.
+fn drop_stream(state: State, id: String) -> State {
+  case dict.get(state.open, id) {
+    Error(Nil) -> state
+    Ok(monitor) -> {
+      process.demonitor_process(monitor)
+      State(
+        ..state,
+        open: dict.delete(state.open, id),
+        mailbox: process.deselect_specific_monitor(state.mailbox, monitor),
+      )
+    }
+  }
+}
+
 // Ends an exchange that is not in progress. An open stream is known to the
 // child; anything else is still waiting in the mailbox or was answered.
 fn give_up(state: State, id: String) -> State {
-  case set.contains(state.open, id) {
+  case dict.has_key(state.open, id) {
     True -> withdraw(state, id)
     False -> abandon(state, id)
   }
@@ -583,8 +615,7 @@ fn abandon(state: State, id: String) -> State {
   let others = list.filter(state.abandoned, fn(found) { found != id })
   let state =
     State(
-      ..state,
-      open: set.delete(state.open, id),
+      ..drop_stream(state, id),
       abandoned: list.take([id, ..others], max_abandoned),
     )
   State(
@@ -597,7 +628,7 @@ fn abandon(state: State, id: String) -> State {
 // Whether somebody may still read this frame.
 fn expected(state: State, frame: BitArray) -> Bool {
   case subscription_id(frame), response_id(frame) {
-    Ok(id), _ -> set.contains(state.open, id)
+    Ok(id), _ -> dict.has_key(state.open, id)
     _, Ok(Some(id)) -> !list.contains(state.abandoned, id)
     _, _ -> True
   }
@@ -724,7 +755,7 @@ fn await_notification(
   queued: List(Message),
   selector: process.Selector(Message),
 ) -> Await {
-  let open = set.contains(state.open, id)
+  let open = dict.has_key(state.open, id)
   case take_notification(state.notifications, id) {
     // The stream was closed during the wait; the child stays usable.
     _ if !open -> Failed(Cancelled, state, queued)
@@ -889,13 +920,17 @@ fn take_notification(
   }
 }
 
+// The child is gone and its streams with it.
 fn reset(state: State) -> State {
+  dict.keys(state.open) |> list.fold(clear(state), drop_stream)
+}
+
+fn clear(state: State) -> State {
   State(
     ..state,
     framer: new_framer(state.max_frame_bytes),
     frames: [],
     notifications: [],
-    open: set.new(),
     abandoned: [],
   )
 }
