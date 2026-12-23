@@ -2077,8 +2077,8 @@ pub opaque type Continuation(output) {
 /// so is a tool whose annotations are invalid (see `list_tools`). When
 /// the definition's schema lacks annotations the server declares, the server
 /// refuses the call: take the schema from `list_tools` and use
-/// `call_discovered`, or add them with `tool.with_parameter_header`. The
-/// client never fetches the schema and retries by itself.
+/// `call_discovered`, or set it with `tool.with_input_schema`. The client
+/// never fetches the schema and retries by itself.
 pub fn call(
   client: Client,
   definition: tool.Definition(input, output),
