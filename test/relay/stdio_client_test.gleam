@@ -226,7 +226,7 @@ pub fn listen_ends_when_its_view_is_cancelled_test() {
       cancellation.cancel(token)
     })
   let started = monotonic_ms()
-  let assert Error(client.Cancelled(client.MaybeSent)) =
+  let assert Error(client.Cancelled(client.Completed)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   assert monotonic_ms() - started < 1500
@@ -244,7 +244,7 @@ pub fn listen_ends_at_its_view_deadline_test() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(1000)))
     |> client.listen([subscriptions.ToolsListChanged])
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.TimedOut(client.Completed)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   assert monotonic_ms() - started < 1500
@@ -857,7 +857,7 @@ pub fn unread_stream_ends_at_its_deadline_test() {
   process.sleep(500)
   // The child is told although nobody reads.
   assert answer(peer, "cancels") == "1"
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.TimedOut(client.Completed)) =
     client.next_notification(stream, duration.milliseconds(100))
     |> reason_support.of
   client.close(peer)

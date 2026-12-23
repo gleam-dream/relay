@@ -778,7 +778,7 @@ pub fn in_process_listen_ends_when_its_view_is_cancelled_test() {
       cancellation.cancel(token)
     })
   let started = monotonic_ms()
-  let assert Error(client.Cancelled(client.MaybeSent)) =
+  let assert Error(client.Cancelled(client.Completed)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500
@@ -820,7 +820,7 @@ pub fn in_process_listen_ends_at_its_view_deadline_test() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.TimedOut(client.Completed)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500

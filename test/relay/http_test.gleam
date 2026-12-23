@@ -12,6 +12,11 @@ import gleam/result
 import gleam/string
 import gleam/time/duration
 import gleeunit/should
+import http_gun
+import http_gun/cancellation
+import http_gun/config as gun_config
+import http_gun/deadline
+import http_gun/destination
 import json/blueprint/codec
 import mist
 import relay/client
@@ -1654,11 +1659,71 @@ pub fn listen_streams_end_at_the_listen_timeout_test() {
   let assert Ok(subscription) =
     client.listen(peer, [subscriptions.ToolsListChanged])
 
-  let assert Error(client.TimedOut(_)) =
+  let assert Error(ended) =
     wait_for_notification(subscription, monotonic_ms() + 2000)
-    |> reason_support.of
+  let assert client.TimedOut(client.Completed) = client.reason(ended)
+  // The server had confirmed the stream, so no part of it is in doubt.
+  assert !client.is_retryable(ended, idempotent: True)
 
   client.close(peer)
+  http.stop(listener)
+}
+
+pub fn listen_streams_end_by_their_views_limits_as_completed_test() {
+  let listener = http.new(echo_server()) |> started
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) = client.connect(config)
+  let assert Ok(short) =
+    client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
+    |> client.listen([subscriptions.ToolsListChanged])
+  let assert Error(client.TimedOut(client.Completed)) =
+    wait_for_notification(short, monotonic_ms() + 2000)
+    |> reason_support.of
+
+  use token <- cancellation.with_token
+  let assert Ok(cancelled) =
+    client.with_cancellation(peer, token)
+    |> client.listen([subscriptions.ToolsListChanged])
+  cancellation.cancel(token)
+  let assert Error(client.Cancelled(client.Completed)) =
+    wait_for_notification(cancelled, monotonic_ms() + 2000)
+    |> reason_support.of
+  client.close(peer)
+  http.stop(listener)
+}
+
+// Silence is a sign of a lost server and not a limit of this stream, so a
+// client that reconnects must still learn that it may.
+pub fn a_silent_listen_stream_stays_retryable_test() {
+  let listener =
+    http.new(echo_server())
+    |> http.with_sse_keepalive(duration.seconds(10))
+    |> started
+  let assert Ok(gun) =
+    gun_config.default()
+    |> gun_config.with_destination(
+      destination.default() |> destination.allow_loopback,
+    )
+    |> gun_config.with_idle_timeout(
+      gun_config.After(duration.milliseconds(300)),
+    )
+    |> http_gun.start
+  let assert Ok(config) =
+    client.http(
+      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
+    )
+  let assert Ok(peer) = config |> client.with_http_client(gun) |> client.connect
+  let assert Ok(subscription) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  let assert Error(lost) =
+    wait_for_notification(subscription, monotonic_ms() + 2000)
+  let assert client.TimedOut(client.MaybeSent) = client.reason(lost)
+  assert client.is_retryable(lost, idempotent: True)
+  client.close(peer)
+  http_gun.stop(gun)
   http.stop(listener)
 }
 
