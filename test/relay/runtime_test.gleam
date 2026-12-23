@@ -83,6 +83,16 @@ fn slow_tool() -> tool.Tool(String) {
   })
 }
 
+/// A handler that runs until it is cancelled, so it holds its place at the
+/// exchange limit for as long as a test needs it.
+fn held_tool() -> tool.Tool(String) {
+  tool.define("held", codec.success(Nil), codec.success(Nil))
+  |> tool.handle_call(fn(call, _input) {
+    process.selector_receive_forever(tool.cancelled(call))
+    Ok(tool.complete(Nil))
+  })
+}
+
 fn fail_tool() -> tool.Tool(String) {
   tool.define("fail", property("name", codec.string()), greeting())
   |> tool.handle(fn(_user: String) -> Result(String, String) {
@@ -656,11 +666,11 @@ pub fn only_a_checked_cancellation_passes_the_exchange_limit_test() {
     runtime.config()
     |> runtime.with_max_live_exchanges(1)
     |> runtime.with_max_frame_bytes(400)
-  let #(rt, _outputs) = start_collecting(sample_server(), config)
+  let #(rt, _outputs) = start_collecting(server.new([held_tool()]), config)
   let send = fn(frame) {
     runtime.send_frame(rt, reducer.new_exchange_id(), "ctx", frame, None)
   }
-  let assert Ok(Nil) = send(slow_frame("busy", 500))
+  let assert Ok(Nil) = send(call_frame("busy", "held", json.object([])))
 
   let notification = <<
     "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}":utf8,
@@ -708,11 +718,11 @@ pub fn number_out_of_range_does_not_stop_the_runtime_test() {
 
 pub fn number_out_of_range_is_refused_at_the_exchange_limit_test() {
   let config = runtime.config() |> runtime.with_max_live_exchanges(1)
-  let #(rt, _outputs) = start_collecting(sample_server(), config)
+  let #(rt, _outputs) = start_collecting(server.new([held_tool()]), config)
   let send = fn(frame) {
     runtime.send_frame(rt, reducer.new_exchange_id(), "ctx", frame, None)
   }
-  let assert Ok(Nil) = send(slow_frame("busy", 500))
+  let assert Ok(Nil) = send(call_frame("busy", "held", json.object([])))
   send(<<"{\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"x\":1e400}":utf8>>)
   |> should.equal(Error(runtime.TooManyLiveExchanges(1, 1)))
   runtime.stop(rt)
