@@ -39,6 +39,9 @@ This file starts after Relay 0.5.1. For earlier versions, see the
     the command as shell text. Each child has three or four small helper
     processes and sees the extra variables `PWD`, `SHLVL` and, on some systems,
     `_`.
+  - The script passes requests on, so more of a request fits on its way to a
+    child that reads nothing. A request that times out there can now fail with
+    `MaybeSent` where it said `NotSent`, for example one of 300 kB on Linux.
   - On Windows, and without `/bin/sh`, `cat` or `sleep`, nothing changes.
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
   annotations, so a tool may disappear after you upgrade.** Nothing reports
