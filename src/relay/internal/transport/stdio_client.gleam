@@ -220,10 +220,9 @@ pub fn request(
 ) -> Result(BitArray, Failure) {
   let limit = answered_by(deadline, cancellation)
   let busy = mailbox_size(client.owner) >= max_pending
-  case busy, wait.ended(limit) {
-    True, _ -> Error(Busy(max_pending))
-    False, Some(wait.Cancelled) -> Error(Cancelled)
-    False, _ ->
+  case busy {
+    True -> Error(Busy(max_pending))
+    False ->
       ask(client, id, limit, Request(bytes, id, deadline, max_pending, _))
       |> result.try(within(_, max_bytes))
   }
@@ -358,6 +357,7 @@ fn handle_message(
         Ok(#(port, caller)) ->
           settle(
             state,
+            id,
             exchange(state, port, caller, bytes, id, deadline, []),
             reply_to(reply),
           )
@@ -374,6 +374,7 @@ fn handle_message(
           send_command(port, bit_array.append(bytes, <<"\n">>))
           settle(
             state,
+            id,
             await_notification(state, deadline, id, [], state.mailbox),
             reply_to(reply),
           )
@@ -408,6 +409,7 @@ fn handle_message(
             other ->
               settle(
                 state,
+                id,
                 other,
                 #(
                   fn(frame) { process.send(reply, Ok(Some(frame))) },
@@ -445,6 +447,7 @@ fn reply_to(
 
 fn settle(
   state: State,
+  id: String,
   outcome: Await,
   reply: #(fn(BitArray) -> Nil, fn(Failure) -> Nil),
 ) -> actor.Next(State, Message) {
@@ -457,6 +460,15 @@ fn settle(
     Failed(Cancelled, next, queued) -> {
       fail(Cancelled)
       requeue(next, queued)
+    }
+    // The child was asked and has not answered: only this exchange ends.
+    Failed(TimedOut, next, queued) -> {
+      fail(TimedOut)
+      case dict.has_key(next.open, id) {
+        True -> give_up(next, id)
+        False -> withdraw(next, id)
+      }
+      |> requeue(queued)
     }
     Failed(failure, failed, queued) -> {
       close_port(failed.port)

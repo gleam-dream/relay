@@ -1,5 +1,5 @@
-//// Waits for another process's answer. Every wait of a client goes through
-//// here, so each one ends with the answer, the other process, its deadline
+//// Waits for another process's answer. A caller of a stdio or in-process
+//// client waits only here, so each wait ends with the answer, the other process, its deadline
 //// or its cancellation, whichever comes first.
 
 import gleam/erlang/atom

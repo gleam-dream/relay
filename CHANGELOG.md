@@ -62,11 +62,21 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   crash the caller in process.
 - An in-process call is limited only by the client's timeout and deadline. It
   used to fail after 30 seconds with an internal error, whatever the timeout.
-- A stdio or in-process listen stream ends when its view is cancelled or its
-  deadline passes. A listen that is cancelled while it waits for its turn on
+- **A stdio call that times out no longer closes the child.** Only that call
+  ends, and the server is told, as with a cancelled call. The same holds for a
+  listen that times out before its acknowledgement. A child that hangs stays
+  until you call `client.close`; until then each call waits out its own timeout.
+- A call or listen whose view was already cancelled, or whose deadline had
+  passed, starts nothing on any transport and reports `NotSent`. In process it
+  used to start the handler.
+- An in-process call beyond 100 open calls and streams fails with
+  `TooManyPendingCalls(100)`. It used to say `ConnectionClosed(NotSent)`.
+- Reading a stdio or in-process listen stream ends it when its view is cancelled
+  or its deadline has passed. A listen that is cancelled while it waits for its turn on
   stdio is never sent.
 - Notifications that arrive late for a closed stdio stream are dropped. They
   could overflow the buffers and end the connection.
 - A server at its exchange limit still accepts `notifications/cancelled`.
-- The HTTP server refuses a `Host` with text after a bracketed address, such
-  as `[::1].evil.example`.
+- The HTTP server reads `Host` with the parser it uses for `Origin`. It refuses
+  text after a bracketed address, such as `[::1].evil.example`, a port outside 0
+  to 65535, and an IPv6 address without brackets.

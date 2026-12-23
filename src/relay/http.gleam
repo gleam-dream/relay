@@ -2158,35 +2158,16 @@ fn media_type(content_type: String) -> String {
   }
 }
 
+// The port is not compared. An allowed IPv6 address needs no brackets.
 fn host_allowed(authority: String, allowed: List(String)) -> Bool {
-  let host = authority_host(string.lowercase(authority))
-  list.any(allowed, fn(candidate) {
-    host == authority_host(string.lowercase(candidate))
-  })
-}
-
-fn authority_host(authority: String) -> String {
-  case string.starts_with(authority, "[") {
-    // Only a port may follow the bracket; anything else is another name.
-    True ->
-      case string.split_once(string.drop_start(authority, 1), on: "]") {
-        Ok(#(host, "")) -> host
-        Ok(#(host, ":" <> port)) ->
-          case int.parse(port) {
-            Ok(_) -> host
-            Error(Nil) -> authority
-          }
-        _ -> authority
-      }
-    False ->
-      case string.split(authority, on: ":") {
-        [host, port] ->
-          case int.parse(port) {
-            Ok(_) -> host
-            Error(_) -> authority
-          }
-        _ -> authority
-      }
+  case origin.authority(string.lowercase(authority)) {
+    Error(Nil) -> False
+    Ok(#(host, _)) ->
+      list.any(allowed, fn(candidate) {
+        origin.authority(origin.bracketed(string.lowercase(candidate)))
+        |> result.map(fn(candidate) { candidate.0 == host })
+        |> result.unwrap(False)
+      })
   }
 }
 
