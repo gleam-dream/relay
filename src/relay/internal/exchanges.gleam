@@ -165,18 +165,22 @@ type Phase {
   Over(unread: List(BitArray), failure: Failure)
 }
 
+/// Closed or lost for good once it is `Down`.
+type Connection(key, input) {
+  /// While `writing`, the last request is still on its way to the peer. A peer
+  /// that stops reading so holds one request, however many time out.
+  Up(link: Link(key, input), writing: Bool)
+  Down
+}
+
 type State(key, input) {
   State(
-    /// `None` once it was closed or lost.
-    link: Option(Link(key, input)),
+    connection: Connection(key, input),
     peer: Monitor,
     /// Oldest first. Only a call in flight, or a peer that has not taken the
     /// last request, holds requests here.
     waiting: List(Waiting(key)),
     exchanges: Dict(key, Exchange),
-    /// Whether the last request is still on its way to the peer. A peer that
-    /// stops reading so holds one request, however many time out.
-    writing: Bool,
     /// `Some(n)` sends one call at a time while at most `n` requests wait.
     max_waiting: Option(Int),
     self: Subject(Command(key, input)),
@@ -208,11 +212,10 @@ pub fn start(
       |> process.select_map(input, Input)
       |> process.select_monitors(Exit)
     State(
-      link: Some(link),
+      connection: Up(link, writing: False),
       peer: process.monitor(link.peer),
       waiting: [],
       exchanges: dict.new(),
-      writing: False,
       max_waiting: max_waiting,
       self: commands,
     )
@@ -349,12 +352,12 @@ fn handle(
       }
       |> actor.continue
     Input(input) ->
-      case state.link {
+      case state.connection {
         // Sent before the link was closed.
-        None -> state
-        Some(link) -> {
+        Down -> state
+        Up(link, writing) -> {
           let #(events, reader) = link.reader.read(input)
-          State(..state, link: Some(Link(..link, reader: reader)))
+          State(..state, connection: Up(Link(..link, reader:), writing))
           |> list.fold(events, _, receive)
         }
       }
@@ -407,7 +410,7 @@ fn advance(state: State(key, input)) -> State(key, input) {
 // Whether a call in flight, or the last request itself, holds what comes next.
 fn held(state: State(key, input)) -> Bool {
   use <- bool.guard(state.max_waiting == None, False)
-  use <- bool.guard(state.writing, True)
+  use <- bool.guard(is_writing(state.connection), True)
   dict.values(state.exchanges)
   |> list.any(fn(exchange) {
     case exchange.phase {
@@ -417,23 +420,30 @@ fn held(state: State(key, input)) -> Bool {
   })
 }
 
+fn is_writing(connection: Connection(key, input)) -> Bool {
+  case connection {
+    Up(writing:, ..) -> writing
+    Down -> False
+  }
+}
+
 fn send(state: State(key, input), waiting: Waiting(key)) -> State(key, input) {
   let Waiting(request, asker, caller) = waiting
   let cancelled =
     option.map(request.cancellation, cancellation.is_cancelled)
     |> option.unwrap(False)
   let late = monotonic_ms() >= asker.deadline
-  case state.link {
-    Some(link) if !cancelled && !late -> {
+  case state.connection {
+    Up(link:, ..) if !cancelled && !late -> {
       link.write(request.key, request.frame)
-      State(..state, writing: True)
+      State(..state, connection: Up(link, writing: True))
       |> put(request.key, Exchange(caller, Sent(request.kind, asker), None))
     }
-    link -> {
-      drop(waiting, case link, cancelled {
-        None, _ -> Disconnected
-        Some(_), True -> GivenUp
-        Some(_), False -> OutOfTime
+    connection -> {
+      drop(waiting, case connection, cancelled {
+        Down, _ -> Disconnected
+        Up(..), True -> GivenUp
+        Up(..), False -> OutOfTime
       })
       state
     }
@@ -489,10 +499,15 @@ fn reading(readers: List(Asker(News))) -> Phase {
 fn receive(state: State(key, input), event: Event(key)) -> State(key, input) {
   case event {
     Broken(detail) -> {
-      option.map(state.link, fn(link) { link.violated(detail) })
+      with_link(state, fn(link) { link.violated(detail) })
       lose_link(state, Violated(detail))
     }
-    Taken -> State(..state, writing: False) |> advance
+    Taken ->
+      case state.connection {
+        Up(link:, ..) ->
+          State(..state, connection: Up(link, writing: False)) |> advance
+        Down -> state
+      }
     Rejected(key, refusal) -> {
       use exchange <- known(state, key)
       case exchange.phase {
@@ -668,9 +683,9 @@ fn end_stream(state: State(key, input), key: key) -> State(key, input) {
 
 // Closes the link and ends what depended on it.
 fn lose_link(state: State(key, input), cause: Cause) -> State(key, input) {
-  option.map(state.link, fn(link) { link.close() })
+  with_link(state, fn(link) { link.close() })
   list.each(state.waiting, drop(_, cause))
-  State(..state, link: None, waiting: [])
+  State(..state, connection: Down, waiting: [])
   |> dict.fold(state.exchanges, _, fn(state, key, exchange) {
     case exchange.phase {
       Sent(_, asker) -> settle(state, key, exchange, asker, Error(Ended(cause)))
@@ -719,8 +734,17 @@ fn remove(
 }
 
 fn tell(state: State(key, input), key: key) -> Nil {
-  option.map(state.link, fn(link) { link.cancel(key) })
-  |> option.unwrap(Nil)
+  with_link(state, fn(link) { link.cancel(key) })
+}
+
+fn with_link(
+  state: State(key, input),
+  run: fn(Link(key, input)) -> Nil,
+) -> Nil {
+  case state.connection {
+    Up(link:, ..) -> run(link)
+    Down -> Nil
+  }
 }
 
 fn asker(
