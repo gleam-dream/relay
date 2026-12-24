@@ -2,6 +2,7 @@
 //// or the client is closed. A program that repeats a call for as long as
 //// `is_retryable` allows must stop there, on every transport.
 
+import gleam/bool
 import gleam/erlang/process
 import gleam/int
 import gleam/list
@@ -94,9 +95,10 @@ fn attempt(
   idempotent: Bool,
   left: Int,
 ) -> List(client.Reason) {
-  case left, operation() {
-    0, _ | _, Ok(_) -> []
-    _, Error(error) -> [
+  use <- bool.guard(left == 0, [])
+  case operation() {
+    Ok(_) -> []
+    Error(error) -> [
       client.reason(error),
       ..case client.is_retryable(error, idempotent:) {
         True -> attempt(operation, idempotent, left - 1)
@@ -352,6 +354,14 @@ pub fn read_of_a_closed_subscription_says_cancelled_test() {
   client.close(peer)
 }
 
+fn ended_by(monitor: process.Monitor) -> process.ExitReason {
+  let assert Ok(down) =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(2000)
+  down.reason
+}
+
 /// A client whose connecting process has ended, by itself or killed.
 fn orphan(transport: Transport, killed: Bool) -> client.Client {
   let peers = process.new_subject()
@@ -363,8 +373,18 @@ fn orphan(transport: Transport, killed: Bool) -> client.Client {
         False -> Nil
       }
     })
+  let monitor = process.monitor(connector)
   let assert Ok(peer) = process.receive(peers, 2000)
-  process.kill(connector)
+  case killed {
+    True -> process.kill(connector)
+    False -> Nil
+  }
+  assert ended_by(monitor)
+    == case killed {
+      True -> process.Killed
+      False -> process.Normal
+    }
+  // What is linked to the connector hears of it a moment later.
   process.sleep(200)
   peer
 }
