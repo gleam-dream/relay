@@ -1063,8 +1063,8 @@ fn http_peer(
     |> destination.allow_private
     |> destination.only_hosts([entry])
     |> destination.with_plaintext(plaintext)
-  use #(gun, owned) <- result.try(case config.http_client {
-    Some(gun) -> Ok(#(http_gun.with_destination(gun, policy), False))
+  use #(gun, lifetime) <- result.try(case config.http_client {
+    Some(gun) -> Ok(#(http_gun.with_destination(gun, policy), None))
     None -> {
       let settings =
         gun_config.default()
@@ -1083,17 +1083,14 @@ fn http_peer(
         Some(label) -> gun_config.with_label(settings, label)
         None -> settings
       }
-      case http_gun.start(settings) {
-        Ok(gun) -> Ok(#(gun, True))
+      case http_owner.start_peer(settings) {
+        Ok(#(gun, pid)) -> Ok(#(gun, Some(pid)))
         Error(http_gun.InvalidConfig(_)) -> Error(config_error(Url))
         Error(_) -> Error(setup_error(ConnectFailed))
       }
     }
   })
-  let lifetime = case owned {
-    True -> Some(http_owner.peer_lifetime())
-    False -> None
-  }
+  let owned = lifetime != None
   let scheme = case secure {
     True -> http.Https
     False -> http.Http
@@ -1249,12 +1246,12 @@ fn http_peer(
       }
     },
     close: fn() {
-      case owned {
-        True -> {
-          option.map(lifetime, process.kill)
+      case lifetime {
+        Some(pid) -> {
+          http_owner.close_peer(pid)
           http_gun.stop(gun)
         }
-        False -> Nil
+        None -> Nil
       }
     },
   ))

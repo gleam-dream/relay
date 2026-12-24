@@ -325,7 +325,7 @@ fn await_restart(name: process.Name(a)) -> Nil {
 }
 
 @external(erlang, "relay_race_ffi", "links")
-fn links() -> List(process.Pid)
+fn links_of(process: process.Pid) -> List(process.Pid)
 
 // The connecting process outlives the connection pool that Relay started, and
 // nothing starts that pool again.
@@ -333,14 +333,87 @@ pub fn death_of_relays_own_http_client_closes_the_client_test() {
   process.trap_exits(True)
   let error =
     interrupted_call(fn(config) {
-      let before = links()
-      let peer = connected(config)
-      let assert [pool] =
-        list.filter(links(), fn(pid) { !list.contains(before, pid) })
+      let #(peer, pool) = with_pool(config)
       #(peer, fn() { process.kill(pool) })
     })
   assert client.reason(error) == client.ClientClosed(client.MaybeSent)
   process.trap_exits(False)
+}
+
+/// A client and the connection pool that Relay started for it.
+fn with_pool(config: client.Config) -> #(client.Client, process.Pid) {
+  let before = links_of(process.self())
+  let peer = connected(config)
+  let assert [lifetime] =
+    list.filter(links_of(process.self()), fn(pid) {
+      !list.contains(before, pid)
+    })
+  let assert [pool] =
+    list.filter(links_of(lifetime), fn(pid) { pid != process.self() })
+  #(peer, pool)
+}
+
+pub fn death_of_relays_own_http_client_ends_the_wait_for_headers_test() {
+  process.trap_exits(True)
+  let begun = process.new_subject()
+  let #(peer, pool) = with_pool(blocking_headers(begun))
+  let ended = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() { process.send(ended, client.discover(peer)) })
+  let assert Ok(Nil) = process.receive(begun, 2000)
+  process.kill(pool)
+  let assert Ok(Error(error)) = process.receive(ended, 2000)
+  assert client.reason(error) == client.ClientClosed(client.NotSent)
+
+  stops_at_once(peer, "dead pool", client.ClientClosed(client.NotSent))
+  assert process.receive(begun, 100) == Error(Nil)
+  process.trap_exits(False)
+}
+
+// The application's supervisor may start its client again during the wait.
+pub fn stop_of_the_applications_http_client_leaves_the_wait_for_headers_test() {
+  let begun = process.new_subject()
+  let assert Ok(gun) = http_gun.start(loopback())
+  let peer =
+    blocking_headers(begun)
+    |> client.with_http_client(gun)
+    |> client.with_timeout(duration.milliseconds(300))
+    |> connected
+  http_gun.stop(gun)
+  let assert Error(error) = client.discover(peer)
+  assert client.reason(error) == client.TimedOut(client.NotSent)
+  assert process.receive(begun, 0) == Ok(Nil)
+}
+
+fn blocking_headers(begun: process.Subject(Nil)) -> client.Config {
+  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  client.with_headers(config, fn() {
+    process.send(begun, Nil)
+    process.sleep_forever()
+    []
+  })
+}
+
+pub fn crash_of_relays_own_http_client_reaches_the_connecting_process_test() {
+  let pools = process.new_subject()
+  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let connector =
+    process.spawn_unlinked(fn() {
+      process.send(pools, with_pool(config).1)
+      process.sleep_forever()
+    })
+  let monitor = process.monitor(connector)
+  let assert Ok(pool) = process.receive(pools, 2000)
+  process.kill(pool)
+  assert ended_by(monitor) == process.Killed
+}
+
+fn ended_by(monitor: process.Monitor) -> process.ExitReason {
+  let assert Ok(down) =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(down) { down })
+    |> process.selector_receive(2000)
+  down.reason
 }
 
 pub fn read_of_a_closed_subscription_says_cancelled_test() {
@@ -352,14 +425,6 @@ pub fn read_of_a_closed_subscription_says_cancelled_test() {
   client.close_subscription(stream)
   assert client.reason(end_of(stream)) == client.Cancelled(client.MaybeSent)
   client.close(peer)
-}
-
-fn ended_by(monitor: process.Monitor) -> process.ExitReason {
-  let assert Ok(down) =
-    process.new_selector()
-    |> process.select_specific_monitor(monitor, fn(down) { down })
-    |> process.selector_receive(2000)
-  down.reason
 }
 
 /// A client whose connecting process has ended, by itself or killed.

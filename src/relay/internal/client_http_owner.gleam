@@ -5,7 +5,9 @@ import gleam/bool
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import http_gun
 import http_gun/cancellation.{type Token}
+import http_gun/config as gun_config
 import relay/internal/wait
 
 pub type Failure {
@@ -51,17 +53,37 @@ type State {
 @external(erlang, "relay_ffi", "rescue_run")
 fn rescue(run: fn() -> a) -> Result(a, String)
 
-// The owned HTTP peer has one explicit close signal. Borrowed clients do not.
-pub fn peer_lifetime() -> Pid {
-  let parent = process.self()
-  process.spawn_unlinked(fn() {
-    let monitor = process.monitor(parent)
-    let _ =
-      process.new_selector()
-      |> process.select_specific_monitor(monitor, fn(_) { Nil })
-      |> process.selector_receive_forever
-    Nil
-  })
+/// Starts the HTTP Gun client that Relay owns, and the process that stands for
+/// it: linked to both, it ends with the client or the connecting process, and
+/// passes a crash of one on to the other.
+pub fn start_peer(
+  settings: gun_config.Config,
+) -> Result(#(http_gun.Client, Pid), http_gun.StartError) {
+  let reply = process.new_subject()
+  let pid =
+    process.spawn(fn() {
+      process.trap_exits(True)
+      let started = http_gun.start(settings)
+      process.send(reply, started)
+      use _ <- result.map(started)
+      let exit =
+        process.new_selector()
+        |> process.select_trapped_exits(fn(exit) { exit })
+        |> process.selector_receive_forever
+      use <- bool.guard(exit.reason == process.Normal, Nil)
+      process.kill(process.self())
+    })
+  process.receive_forever(reply) |> result.map(fn(gun) { #(gun, pid) })
+}
+
+/// Ends the peer without a crash, and returns when it is gone.
+pub fn close_peer(pid: Pid) -> Nil {
+  ended(pid, fn() { process.send_exit(pid) })
+}
+
+fn ended(pid: Pid, after: fn() -> Nil) -> Nil {
+  let _ = wait.for(process.new_subject(), pid, wait.unlimited, after)
+  Nil
 }
 
 pub fn acquire(
@@ -110,8 +132,7 @@ pub fn finish(owner: Owner) -> Option(Failure) {
     ask(owner, Finish)
     |> result.unwrap(Some(Cancelled))
   // Nothing of the request outlives this call.
-  let _ =
-    wait.for(process.new_subject(), owner.pid, wait.unlimited, fn() { Nil })
+  ended(owner.pid, fn() { Nil })
   reason
 }
 
