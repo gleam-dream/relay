@@ -38,14 +38,18 @@ pub type Failure {
   Refused(refusal: Refusal)
   /// The stream was acknowledged and is over.
   StreamEnded
+  /// The stream was acknowledged, and ended with the connection.
+  StreamLost
 }
 
 pub type Cause {
   OutOfTime
-  /// The caller gave it up, or the client was closed.
+  /// The caller gave it up.
   GivenUp
-  /// The peer is gone.
-  Disconnected
+  /// The client was closed or its peer is gone, so nothing can be sent again.
+  Closed
+  /// The peer ended the exchange without an answer.
+  Unanswered
   /// The peer broke the protocol, or sent more than a stream keeps.
   Violated(detail: String)
 }
@@ -266,8 +270,7 @@ pub fn next(
 ) -> Result(Option(BitArray), Failure) {
   case ask(owner, key, cancellation, Read(key, deadline, _)) {
     // The owner is gone, and the stream with it.
-    Error(Unsent(Disconnected)) | Error(Ended(Disconnected)) ->
-      Error(StreamEnded)
+    Error(Unsent(Closed)) | Error(Ended(Closed)) -> Error(StreamLost)
     outcome -> outcome
   }
 }
@@ -304,9 +307,8 @@ fn ask(
     case wait.for(reply, from: owner.pid, limit: limit, sending: sending) {
       Ok(answer) -> Ok(answer)
       Error(wait.Cancelled) -> Error(Nil)
-      Error(wait.NotRunning) -> Ok(Error(Unsent(Disconnected)))
-      Error(wait.Stopped) | Error(wait.Expired) ->
-        Ok(Error(Ended(Disconnected)))
+      Error(wait.NotRunning) -> Ok(Error(Unsent(Closed)))
+      Error(wait.Stopped) | Error(wait.Expired) -> Ok(Error(Ended(Closed)))
     }
   }
   case wait(cancellation, question(reply)) {
@@ -346,7 +348,7 @@ fn handle(
     StreamExpired(key) -> end_stream(state, key) |> actor.continue
     Exit(down) ->
       case down.monitor == state.peer, held_by(state, down) {
-        True, _ -> lose_link(state, Disconnected)
+        True, _ -> lose_link(state, Closed)
         False, Ok(key) -> end(state, key, GivenUp)
         False, Error(Nil) -> state
       }
@@ -363,7 +365,7 @@ fn handle(
       }
       |> actor.continue
     Close(reply) -> {
-      let _ = lose_link(state, GivenUp)
+      let _ = lose_link(state, Closed)
       process.send(reply, Nil)
       actor.stop()
     }
@@ -441,7 +443,7 @@ fn send(state: State(key, input), waiting: Waiting(key)) -> State(key, input) {
     }
     connection -> {
       drop(waiting, case connection, cancelled {
-        Down, _ -> Disconnected
+        Down, _ -> Closed
         Up(..), True -> GivenUp
         Up(..), False -> OutOfTime
       })
@@ -521,7 +523,7 @@ fn receive(state: State(key, input), event: Event(key)) -> State(key, input) {
       case exchange.phase {
         Sent(_, asker) -> settle(state, key, exchange, asker, Ok(frame))
         Unread(..) | Reading(..) ->
-          deliver(state, key, exchange, frame) |> finish(key)
+          deliver(state, key, exchange, frame) |> finish(key, StreamEnded)
         Over(..) -> state
       }
     }
@@ -542,8 +544,8 @@ fn receive(state: State(key, input), event: Event(key)) -> State(key, input) {
       use exchange <- known(state, key)
       case exchange.phase {
         Sent(_, asker) ->
-          settle(state, key, exchange, asker, Error(Ended(Disconnected)))
-        Unread(..) | Reading(..) | Over(..) -> finish(state, key)
+          settle(state, key, exchange, asker, Error(Ended(Unanswered)))
+        Unread(..) | Reading(..) | Over(..) -> finish(state, key, StreamEnded)
       }
     }
   }
@@ -607,15 +609,19 @@ fn deliver(
   }
 }
 
-// The peer ended this stream. What is unread stays for its reader.
-fn finish(state: State(key, input), key: key) -> State(key, input) {
+// This stream is over. What is unread stays for its reader.
+fn finish(
+  state: State(key, input),
+  key: key,
+  failure: Failure,
+) -> State(key, input) {
   use exchange <- known(state, key)
   case exchange.phase {
     Reading(first, rest) -> {
-      list.each([first, ..rest], answer(_, Error(StreamEnded)))
+      list.each([first, ..rest], answer(_, Error(failure)))
       remove(state, key, exchange)
     }
-    Unread(frames) -> move(state, key, exchange, Over(frames, StreamEnded))
+    Unread(frames) -> move(state, key, exchange, Over(frames, failure))
     Sent(..) | Over(..) -> state
   }
 }
@@ -635,7 +641,7 @@ fn end(state: State(key, input), key: key, cause: Cause) -> State(key, input) {
     // Whoever still reads learns that the stream is over.
     Reading(..) -> {
       tell(state, key)
-      finish(state, key)
+      finish(state, key, StreamEnded)
     }
     Unread(..) -> {
       tell(state, key)
@@ -689,7 +695,7 @@ fn lose_link(state: State(key, input), cause: Cause) -> State(key, input) {
   |> dict.fold(state.exchanges, _, fn(state, key, exchange) {
     case exchange.phase {
       Sent(_, asker) -> settle(state, key, exchange, asker, Error(Ended(cause)))
-      Unread(..) | Reading(..) | Over(..) -> finish(state, key)
+      Unread(..) | Reading(..) | Over(..) -> finish(state, key, StreamLost)
     }
   })
 }

@@ -337,9 +337,9 @@ pub fn with_timeout(config: Config, timeout: Duration) -> Config {
 }
 
 /// How long an established HTTP `listen` stream stays open. The stream
-/// ends with `TimedOut` when the time is up, or earlier at a view's
-/// `with_deadline`; reopen it with `listen`. Every HTTP request needs a
-/// finite bound, so a stream cannot stay open forever.
+/// ends with `TimedOut` when the time is up; reopen it with `listen`. A view's
+/// earlier `with_deadline` ends it with `DeadlinePassed` instead. Every HTTP
+/// request needs a finite bound, so a stream cannot stay open forever.
 pub fn with_listen_timeout(config: Config, timeout: Duration) -> Config {
   Config(..config, listen_timeout: timeout)
 }
@@ -463,28 +463,48 @@ pub type Evidence {
 }
 
 /// Why an operation failed, with the call it failed in. It is opaque so
-/// that context can grow without breaking a match: read the failure with
-/// `reason`, the classification with `kind` and `evidence`, and the
-/// correlation the call was sent with, which finds the server's events for
-/// it, with `error_correlation`. An error from `http`, `connect` or a bad
-/// setting precedes any call and carries a fresh correlation that no server
-/// saw.
+/// that context can grow without breaking a match: ask `is_retryable` whether
+/// to send again, read the failure with `reason`, the classification with
+/// `kind` and `evidence`, and the correlation the call was sent with, which
+/// finds the server's events for it, with `error_correlation`. An error from
+/// `http`, `connect` or a bad setting precedes any call and carries a fresh
+/// correlation that no server saw.
 pub opaque type Error {
   Failed(reason: Reason, correlation: Correlation)
 }
 
-/// What went wrong. It may gain variants in a minor release: branch on
-/// `kind` and `evidence`, and match variants of `reason(error)` with a `_`
-/// arm.
+/// What went wrong. It may gain variants in a minor release: match variants
+/// of `reason(error)` with a `_` arm. Ask `is_retryable` whether to send the
+/// request again.
+///
+/// Once a view's token is cancelled (`Cancelled`), its deadline has passed
+/// (`DeadlinePassed`) or the client is closed (`ClientClosed`), every later call
+/// through the same client value fails too. After `TimedOut` and
+/// `ConnectionClosed` a new call can succeed.
 pub type Reason {
   InvalidConfig(field: ConfigField)
   /// The connection or the child process could not be established.
   ConnectFailed
   /// The HTTP client's destination policy refused the host.
   Refused
+  /// A time limit of the configuration ended the call or the stream: the
+  /// request, connect or listen timeout. A new call gets a new limit.
   TimedOut(evidence: Evidence)
+  /// The view's own deadline (`with_deadline`) has passed. When that deadline
+  /// and a time limit fall on the same moment, this is the reason. Relay cannot
+  /// read a deadline set on an HTTP Gun client, so with `with_http_client` such
+  /// a deadline is reported as `TimedOut`.
+  DeadlinePassed(evidence: Evidence)
+  /// The view's token (`with_cancellation`) was cancelled, or the stream was
+  /// closed.
   Cancelled(evidence: Evidence)
+  /// The server or the network ended this request or stream.
   ConnectionClosed(evidence: Evidence)
+  /// The client was closed, or what it was connected to is gone for good: its
+  /// stdio child, its in-process runtime or the process that connected it.
+  /// `connect` again. An HTTP Gun client given with `with_http_client` can come
+  /// back under its supervisor, so its end is `ConnectionClosed`.
+  ClientClosed(evidence: Evidence)
   ResponseTooLarge(limit: Int)
   TooManyPendingCalls(limit: Int)
   /// The server answered with a non-success HTTP status and no JSON-RPC
@@ -548,7 +568,8 @@ pub fn new_error(reason: Reason, correlation: Correlation) -> Error {
 pub type Kind {
   /// Fix the configuration.
   Configuration
-  /// The server could not be reached, or the connection broke.
+  /// The server could not be reached, the connection broke, or the client is
+  /// closed.
   Unreachable
   Timeout
   Cancellation
@@ -564,12 +585,16 @@ pub type Kind {
   TooLarge
 }
 
-/// The closed classification of an error, for branching.
+/// The closed classification of an error, for example to choose a status or a
+/// message. It does not say whether to send the request again: a passed
+/// deadline is a `Timeout` and a closed client is `Unreachable`, and neither
+/// can succeed again. Ask `is_retryable`.
 pub fn kind(error: Error) -> Kind {
   case error.reason {
     InvalidConfig(_) -> Configuration
-    ConnectFailed | Refused | ConnectionClosed(_) -> Unreachable
-    TimedOut(_) -> Timeout
+    ConnectFailed | Refused | ConnectionClosed(_) | ClientClosed(_) ->
+      Unreachable
+    TimedOut(_) | DeadlinePassed(_) -> Timeout
     Cancelled(_) -> Cancellation
     TooManyPendingCalls(_) -> Overloaded
     HttpStatus(..) -> Rejected
@@ -582,7 +607,9 @@ pub fn kind(error: Error) -> Kind {
   }
 }
 
-/// Whether the server may have received the request.
+/// Whether the server may have received the request. `NotSent` says that sending
+/// again cannot duplicate an effect, not that it can succeed: ask
+/// `is_retryable`.
 pub fn evidence(error: Error) -> Evidence {
   case error.reason {
     InvalidConfig(_)
@@ -591,8 +618,11 @@ pub fn evidence(error: Error) -> Evidence {
     | TooManyPendingCalls(_)
     | InvalidArguments(_)
     | InvalidInputResponses -> NotSent
-    TimedOut(evidence) | Cancelled(evidence) | ConnectionClosed(evidence) ->
-      evidence
+    TimedOut(evidence)
+    | DeadlinePassed(evidence)
+    | Cancelled(evidence)
+    | ConnectionClosed(evidence)
+    | ClientClosed(evidence) -> evidence
     ResponseTooLarge(_) | MalformedResponse(_) -> MaybeSent
     HttpStatus(..)
     | RpcError(..)
@@ -602,19 +632,41 @@ pub fn evidence(error: Error) -> Evidence {
   }
 }
 
-/// Whether sending the same request again is safe: always for a failure
-/// that sent nothing, for a lost connection or a timeout only when the
-/// operation is idempotent, and for HTTP 429 and 503.
+/// Whether sending the same request again through the same client is safe and
+/// may succeed: always for a failure that sent nothing, for a lost connection
+/// or a timeout only when the operation is idempotent, and for HTTP 429 and
+/// 503. Never after `Cancelled`, `DeadlinePassed` or `ClientClosed`, because the
+/// client value itself has ended, so a loop that asks this stops there. It
+/// does not wait or count: the pause and the number of attempts are yours.
+///
+/// Two ends of an HTTP Gun client given with `with_http_client` stay retryable,
+/// because Relay cannot tell them from passing ones: a deadline set on that
+/// client, and its stop.
 pub fn is_retryable(error: Error, idempotent idempotent: Bool) -> Bool {
-  case kind(error), evidence(error) {
-    Unreachable, NotSent | Timeout, NotSent | Overloaded, _ -> True
-    Unreachable, MaybeSent | Timeout, MaybeSent -> idempotent
-    Rejected, _ ->
-      case error.reason {
-        HttpStatus(429, _) | HttpStatus(503, _) -> True
-        _ -> False
-      }
-    _, _ -> False
+  let unless_received = fn(evidence) {
+    case evidence {
+      NotSent -> True
+      MaybeSent -> idempotent
+      Completed -> False
+    }
+  }
+  // Every reason is named, so that a new one has to be decided here.
+  case error.reason {
+    TimedOut(evidence) | ConnectionClosed(evidence) -> unless_received(evidence)
+    ConnectFailed | Refused | TooManyPendingCalls(_) -> True
+    HttpStatus(status, _) -> status == 429 || status == 503
+    Cancelled(_)
+    | DeadlinePassed(_)
+    | ClientClosed(_)
+    | InvalidConfig(_)
+    | ResponseTooLarge(_)
+    | RpcError(..)
+    | MalformedResponse(_)
+    | UnsupportedVersion(_)
+    | UnsupportedInputRequest(_)
+    | InvalidArguments(_)
+    | InvalidInputResponses
+    | ListingLimitExceeded(_) -> False
   }
 }
 
@@ -633,9 +685,11 @@ pub fn name(error: Error) -> String {
     ConnectFailed -> "connect_failed"
     Refused -> "refused"
     TimedOut(evidence) -> "timed_out." <> evidence_name(evidence)
+    DeadlinePassed(evidence) -> "deadline_passed." <> evidence_name(evidence)
     Cancelled(evidence) -> "cancelled." <> evidence_name(evidence)
     ConnectionClosed(evidence) ->
       "connection_closed." <> evidence_name(evidence)
+    ClientClosed(evidence) -> "client_closed." <> evidence_name(evidence)
     ResponseTooLarge(_) -> "response_too_large"
     TooManyPendingCalls(_) -> "too_many_pending_calls"
     HttpStatus(status, _) -> "http_status." <> int.to_string(status)
@@ -657,8 +711,10 @@ pub fn describe_error(error: Error) -> String {
     ConnectFailed -> "the MCP server could not be reached"
     Refused -> "the destination policy refused the MCP server's address"
     TimedOut(_) -> "the MCP request timed out"
+    DeadlinePassed(_) -> "the deadline of the MCP client view has passed"
     Cancelled(_) -> "the MCP request was cancelled"
     ConnectionClosed(_) -> "the connection to the MCP server closed"
+    ClientClosed(_) -> "the MCP client is closed"
     ResponseTooLarge(limit) ->
       "the MCP response exceeds " <> int.to_string(limit) <> " bytes"
     TooManyPendingCalls(limit) ->
@@ -723,6 +779,8 @@ type Mirrored =
 type Budget {
   Budget(
     opening_deadline: Int,
+    /// The reason when the time is up: it names the limit that comes first.
+    expired: fn(Evidence) -> Reason,
     deadline: Option(Deadline),
     cancellation: Option(Token),
     correlation: Correlation,
@@ -850,19 +908,25 @@ pub fn connect(config: Config) -> Result(Client, Error) {
 }
 
 /// Closes the connection and every request and stream on it, without
-/// waiting for them. Closing during HTTP header acquisition returns
-/// `Cancelled(NotSent)`; an already-dispatched call retains `MaybeSent`. Over
+/// waiting for them. They fail with `ClientClosed`, and so does every later
+/// call: with `NotSent` when nothing was sent, as during HTTP header
+/// acquisition, and with `MaybeSent` once the request was dispatched; an
+/// acknowledged stdio or in-process stream says `Completed`. Over
 /// HTTP its connection closes, which cancels it on the server; over stdio the
 /// child is closed; in process its handler is cancelled and keeps the
-/// runtime's cancellation grace. A caller's HTTP Gun client
-/// (`with_http_client`) is not stopped, so calls in flight through it run
-/// until they end; cancel them with `with_cancellation`.
+/// runtime's cancellation grace.
+///
+/// A caller's HTTP Gun client (`with_http_client`) is not stopped, and `close`
+/// ends nothing on it: calls in flight run until they end, and later calls are
+/// still sent. End them with `with_cancellation`.
 pub fn close(client: Client) -> Nil {
   client.peer.close()
 }
 
 /// A view whose operations all end by `deadline`, a budget shared across
-/// calls; the client's timeout still applies when it is shorter.
+/// calls; the client's timeout still applies when it is shorter. Once the
+/// deadline has passed, every call through the view fails with
+/// `DeadlinePassed`.
 pub fn with_deadline(client: Client, deadline: Deadline) -> Client {
   Client(..client, deadline: Some(deadline))
 }
@@ -933,18 +997,29 @@ fn check_idempotency_key(
 }
 
 fn budget(client: Client, call: Correlation) -> Budget {
-  let timeout = ms(client.config.timeout)
-  let remaining = case client.deadline {
-    Some(at) -> int.min(timeout, ms(deadline.remaining(at)))
-    None -> timeout
-  }
+  let #(remaining, expired) =
+    first_limit(client.config.timeout, client.deadline)
   Budget(
     opening_deadline: monotonic_ms() + remaining,
+    expired: expired,
     deadline: client.deadline,
     cancellation: client.cancellation,
     correlation: call,
     max_bytes: client.config.max_response_bytes,
   )
+}
+
+// The milliseconds until the first of the two limits, and its reason. On a tie
+// it is the deadline: no later call through the view can succeed.
+fn first_limit(
+  timeout: Duration,
+  deadline: Option(Deadline),
+) -> #(Int, fn(Evidence) -> Reason) {
+  let timeout = ms(timeout)
+  case option.map(deadline, fn(at) { ms(deadline.remaining(at)) }) {
+    Some(left) if left <= timeout -> #(left, DeadlinePassed)
+    _ -> #(timeout, TimedOut)
+  }
 }
 
 fn remaining_ms(budget: Budget) -> Int {
@@ -1015,7 +1090,7 @@ fn http_peer(
       None -> False
     }
     use Nil <- result.try(case closed {
-      True -> Error(Failed(ConnectionClosed(NotSent), budget.correlation))
+      True -> Error(Failed(ClientClosed(NotSent), budget.correlation))
       False -> Ok(Nil)
     })
     let headers = option.unwrap(config.headers, fn() { [] })
@@ -1030,7 +1105,9 @@ fn http_peer(
       budget.cancellation,
       lifetime,
     )
-    |> result.map_error(header_failure(_, budget.correlation))
+    |> result.map_error(fn(failure) {
+      Failed(owner_reason(failure, NotSent, budget), budget.correlation)
+    })
   }
   let build = fn(
     out: Outgoing,
@@ -1097,57 +1174,46 @@ fn http_peer(
         http_gun.with_response(
           client,
           build(out, "application/json, text/event-stream", budget, headers),
-          gun_failure(_, budget.max_bytes, budget.correlation),
+          gun_failure(_, budget),
           fn(response) {
             let answer = case
               response.status,
               is_event_stream(response.headers)
             {
-              200, True ->
-                stream_response(
-                  response.body,
-                  <<>>,
-                  0,
-                  budget.max_bytes,
-                  budget.correlation,
-                )
+              200, True -> stream_response(response.body, <<>>, 0, budget)
               _, _ ->
                 body.collect(response.body, budget.max_bytes)
                 |> result.map(fn(collected) { collected.bytes })
-                |> result.map_error(gun_failure(
-                  _,
-                  budget.max_bytes,
-                  budget.correlation,
-                ))
+                |> result.map_error(gun_failure(_, budget))
             }
             use bytes <- result.map(answer)
             Incoming(response.status, bytes, www_authenticate(response.headers))
           },
         )
       let stopped = http_owner.finish(owner)
-      result.map_error(outcome, owned_failure(_, stopped))
+      result.map_error(outcome, owned_failure(_, stopped, budget))
     },
     listen: fn(out, budget) {
       use #(headers, owner) <- result.try(acquire(budget))
       let client =
         view(budget, config.listen_timeout)
         |> http_gun.with_additional_cancellation(http_owner.token(owner))
+      // HTTP Gun knows only the limits of the whole stream.
+      let #(_, expired) = first_limit(config.listen_timeout, budget.deadline)
+      let whole = Budget(..budget, expired: expired)
       case
         http_gun.open(client, build(out, "text/event-stream", budget, headers))
       {
         Error(failure) ->
           Error(owned_failure(
-            gun_failure(failure, budget.max_bytes, budget.correlation),
+            gun_failure(failure, whole),
             http_owner.finish(owner),
+            budget,
           ))
         Ok(response) ->
           case response.status {
             200 ->
-              owned_stream(
-                sse_stream(response.body, budget.max_bytes, budget.correlation),
-                owner,
-                budget.correlation,
-              )
+              owned_stream(sse_stream(response.body, whole), owner, budget)
               |> first_event(budget)
             status -> {
               let collected = body.collect(response.body, budget.max_bytes)
@@ -1165,8 +1231,9 @@ fn http_peer(
                   ))
                 Error(failure) ->
                   Error(owned_failure(
-                    gun_failure(failure, budget.max_bytes, budget.correlation),
+                    gun_failure(failure, whole),
                     stopped,
+                    budget,
                   ))
               }
             }
@@ -1185,23 +1252,36 @@ fn http_peer(
   ))
 }
 
-fn header_failure(failure: http_owner.Failure, call: Correlation) -> Error {
-  Failed(
-    case failure {
-      http_owner.TimedOut -> TimedOut(NotSent)
-      http_owner.Cancelled -> Cancelled(NotSent)
-      http_owner.HeadersFailed -> InvalidConfig(Headers)
-    },
-    call,
-  )
+// Why the owner of a request ended it.
+fn owner_reason(
+  failure: http_owner.Failure,
+  evidence: Evidence,
+  budget: Budget,
+) -> Reason {
+  case failure {
+    http_owner.OpeningExpired -> budget.expired(evidence)
+    http_owner.StreamExpired -> DeadlinePassed(evidence)
+    http_owner.Cancelled -> Cancelled(evidence)
+    http_owner.PeerClosed -> ClientClosed(evidence)
+    http_owner.HeadersFailed -> InvalidConfig(Headers)
+  }
 }
 
-fn owned_failure(error: Error, stopped: Option(http_owner.Failure)) -> Error {
-  case error.reason, stopped {
-    Cancelled(evidence), Some(http_owner.TimedOut) ->
-      Failed(TimedOut(evidence), error.correlation)
-    _, _ -> error
+// HTTP Gun reports that a request was cancelled or its client stopped; the
+// owner knows why.
+fn owned_failure(
+  error: Error,
+  stopped: Option(http_owner.Failure),
+  budget: Budget,
+) -> Error {
+  let reason = case error.reason, stopped {
+    Cancelled(evidence), Some(failure) ->
+      owner_reason(failure, evidence, budget)
+    ConnectionClosed(evidence), Some(http_owner.PeerClosed) ->
+      ClientClosed(evidence)
+    reason, _ -> reason
   }
+  Failed(reason, error.correlation)
 }
 
 // Waits for the first event of a new stream, and closes it without one.
@@ -1213,7 +1293,7 @@ fn first_event(
     Ok(Some(frame)) -> Ok(#(frame, stream))
     Ok(None) -> {
       stream.close()
-      Error(Failed(TimedOut(MaybeSent), budget.correlation))
+      Error(Failed(budget.expired(MaybeSent), budget.correlation))
     }
     Error(error) -> {
       stream.close()
@@ -1225,7 +1305,7 @@ fn first_event(
 fn owned_stream(
   stream: Stream,
   owner: http_owner.Owner,
-  call: Correlation,
+  budget: Budget,
 ) -> Stream {
   Stream(
     next: fn(wait) {
@@ -1233,7 +1313,7 @@ fn owned_stream(
         Ok(event) -> Ok(event)
         Error(error) -> {
           stream.close()
-          Error(owned_failure(error, http_owner.finish(owner)))
+          Error(owned_failure(error, http_owner.finish(owner), budget))
         }
       }
     },
@@ -1245,14 +1325,7 @@ fn owned_stream(
     establish: fn() {
       http_owner.establish(owner)
       |> result.map_error(fn(failure) {
-        Failed(
-          case failure {
-            http_owner.TimedOut -> TimedOut(MaybeSent)
-            http_owner.Cancelled -> Cancelled(MaybeSent)
-            http_owner.HeadersFailed -> InvalidConfig(Headers)
-          },
-          call,
-        )
+        Failed(owner_reason(failure, MaybeSent, budget), budget.correlation)
       })
     },
   )
@@ -1262,11 +1335,8 @@ fn www_authenticate(headers: List(#(String, String))) -> Option(String) {
   list.key_find(headers, "www-authenticate") |> option.from_result
 }
 
-fn gun_failure(
-  failure: gun_error.Failure,
-  limit: Int,
-  call: Correlation,
-) -> Error {
+fn gun_failure(failure: gun_error.Failure, budget: Budget) -> Error {
+  let call = budget.correlation
   let evidence = case gun_error.evidence(failure) {
     gun_error.NotSent -> NotSent
     gun_error.MaybeSent -> MaybeSent
@@ -1275,8 +1345,13 @@ fn gun_failure(
   case gun_error.kind(failure) {
     gun_error.InvalidInput -> Failed(InvalidConfig(Headers), call)
     gun_error.Refused -> Failed(Refused, call)
-    gun_error.TimedOut -> Failed(TimedOut(evidence), call)
-    gun_error.TooLarge -> Failed(ResponseTooLarge(limit), call)
+    gun_error.TimedOut ->
+      case gun_error.reason(failure) {
+        gun_error.DeadlineExceeded -> Failed(budget.expired(evidence), call)
+        // HTTP Gun's own connect or idle timeout.
+        _ -> Failed(TimedOut(evidence), call)
+      }
+    gun_error.TooLarge -> Failed(ResponseTooLarge(budget.max_bytes), call)
     gun_error.CancelledLocally -> Failed(Cancelled(evidence), call)
     gun_error.Network ->
       case evidence {
@@ -1318,23 +1393,22 @@ fn is_event_stream(headers: List(#(String, String))) -> Bool {
 // returns that frame. Notifications that precede it, such as
 // `notifications/progress`, are skipped. The caller closes the stream, so a
 // server that keeps it open after the response does not hold the call.
-// `read` counts the bytes taken from the stream against `limit`.
+// `read` counts the bytes taken from the stream against the response limit.
 fn stream_response(
   stream: body.Body,
   pending: BitArray,
   read: Int,
-  limit: Int,
-  call: Correlation,
+  budget: Budget,
 ) -> Result(BitArray, Error) {
   case split_event(pending) {
     Some(#(event, rest)) ->
       case event_data(event) {
         Some(data) ->
           case is_notification(data) {
-            True -> stream_response(stream, rest, read, limit, call)
+            True -> stream_response(stream, rest, read, budget)
             False -> Ok(data)
           }
-        None -> stream_response(stream, rest, read, limit, call)
+        None -> stream_response(stream, rest, read, budget)
       }
     None -> {
       use #(pending, read) <- result.try(read_to_blank_line(
@@ -1342,10 +1416,9 @@ fn stream_response(
         pending,
         line_end(pending),
         read,
-        limit,
-        call,
+        budget,
       ))
-      stream_response(stream, pending, read, limit, call)
+      stream_response(stream, pending, read, budget)
     }
   }
 }
@@ -1365,11 +1438,11 @@ fn read_to_blank_line(
   pending: BitArray,
   at: LineEnd,
   read: Int,
-  limit: Int,
-  call: Correlation,
+  budget: Budget,
 ) -> Result(#(BitArray, Int), Error) {
-  case read > limit {
-    True -> Error(Failed(ResponseTooLarge(limit), call))
+  case read > budget.max_bytes {
+    True ->
+      Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation))
     False ->
       case body.next(stream) {
         Ok(body.Chunk(chunk)) -> {
@@ -1377,12 +1450,12 @@ fn read_to_blank_line(
           let read = read + bit_array.byte_size(chunk)
           case blank_line(chunk, at) {
             Ok(Nil) -> Ok(#(pending, read))
-            Error(at) ->
-              read_to_blank_line(stream, pending, at, read, limit, call)
+            Error(at) -> read_to_blank_line(stream, pending, at, read, budget)
           }
         }
-        Ok(body.End(_)) -> Error(Failed(ConnectionClosed(MaybeSent), call))
-        Error(failure) -> Error(gun_failure(failure, limit, call))
+        Ok(body.End(_)) ->
+          Error(Failed(ConnectionClosed(MaybeSent), budget.correlation))
+        Error(failure) -> Error(gun_failure(failure, budget))
       }
   }
 }
@@ -1428,7 +1501,7 @@ fn is_notification(frame: BitArray) -> Bool {
 // event) does not end the wait, so `Ok(None)` means only that no event
 // arrived within the requested wait. The buffer also keeps what an end of the
 // response would prove: only an event shows that the server took the request up.
-fn sse_stream(stream: body.Body, limit: Int, call: Correlation) -> Stream {
+fn sse_stream(stream: body.Body, budget: Budget) -> Stream {
   let buffer = process.new_subject()
   process.send(buffer, #(<<>>, MaybeSent))
   Stream(
@@ -1437,7 +1510,7 @@ fn sse_stream(stream: body.Body, limit: Int, call: Correlation) -> Stream {
       let assert Ok(#(pending, at_end)) = process.receive(buffer, 0)
       let deadline = monotonic_ms() + wait_ms
       let #(event, rest, outcome) =
-        next_event(stream, pending, at_end, deadline, limit, call)
+        next_event(stream, pending, at_end, deadline, budget)
       let at_end = case event {
         Some(_) -> Completed
         None -> at_end
@@ -1457,18 +1530,21 @@ fn next_event(
   pending: BitArray,
   at_end: Evidence,
   deadline: Int,
-  limit: Int,
-  call: Correlation,
+  budget: Budget,
 ) -> #(Option(BitArray), BitArray, Result(Nil, Error)) {
   case split_event(pending) {
     Some(#(event, rest)) ->
       case event_data(event) {
         Some(data) -> #(Some(data), rest, Ok(Nil))
-        None -> next_event(stream, rest, at_end, deadline, limit, call)
+        None -> next_event(stream, rest, at_end, deadline, budget)
       }
     None ->
-      case bit_array.byte_size(pending) > limit {
-        True -> #(None, <<>>, Error(Failed(ResponseTooLarge(limit), call)))
+      case bit_array.byte_size(pending) > budget.max_bytes {
+        True -> #(
+          None,
+          <<>>,
+          Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation)),
+        )
         False ->
           case
             body.next_within(
@@ -1483,18 +1559,17 @@ fn next_event(
                 <<pending:bits, chunk:bits>>,
                 at_end,
                 deadline,
-                limit,
-                call,
+                budget,
               )
             Ok(Some(body.End(_))) -> #(
               None,
               pending,
-              Error(Failed(ConnectionClosed(at_end), call)),
+              Error(Failed(ConnectionClosed(at_end), budget.correlation)),
             )
             Error(failure) -> #(
               None,
               pending,
-              Error(gun_failure(failure, limit, call)),
+              Error(gun_failure(failure, budget)),
             )
           }
       }
@@ -1575,7 +1650,7 @@ fn owned_peer(
         cancellation: budget.cancellation,
       )
       |> result.map(fn(frame) { Incoming(200, frame, None) })
-      |> result.map_error(exchange_failure(_, budget.correlation))
+      |> result.map_error(exchange_failure(_, budget))
     },
     listen: fn(out, budget) {
       let key = key(out)
@@ -1589,8 +1664,13 @@ fn owned_peer(
         }),
         cancellation: budget.cancellation,
       )
-      |> result.map(fn(first) { #(first, exchange_stream(owner, key, budget)) })
-      |> result.map_error(exchange_failure(_, budget.correlation))
+      |> result.map(fn(first) {
+        #(
+          first,
+          exchange_stream(owner, key, Budget(..budget, expired: DeadlinePassed)),
+        )
+      })
+      |> result.map_error(exchange_failure(_, budget))
     },
     close: fn() { exchanges.close(owner) },
   )
@@ -1611,19 +1691,20 @@ fn exchange_stream(
         until: monotonic_ms() + wait_ms,
         cancellation: budget.cancellation,
       )
-      |> result.map_error(exchange_failure(_, budget.correlation))
+      |> result.map_error(exchange_failure(_, budget))
     },
     close: fn() { exchanges.give_up(owner, key) },
   )
 }
 
-fn exchange_failure(failure: exchanges.Failure, call: Correlation) -> Error {
+fn exchange_failure(failure: exchanges.Failure, budget: Budget) -> Error {
   let ended = fn(cause, evidence) {
     case cause {
-      exchanges.OutOfTime -> TimedOut(evidence)
+      exchanges.OutOfTime -> budget.expired(evidence)
       exchanges.GivenUp -> Cancelled(evidence)
-      exchanges.Disconnected | exchanges.Violated(_) ->
-        ConnectionClosed(evidence)
+      exchanges.Unanswered -> ConnectionClosed(evidence)
+      // A peer that broke the protocol was closed.
+      exchanges.Closed | exchanges.Violated(_) -> ClientClosed(evidence)
     }
   }
   let reason = case failure {
@@ -1634,8 +1715,9 @@ fn exchange_failure(failure: exchanges.Failure, call: Correlation) -> Error {
       InvalidArguments("the request exceeds the server's frame limits")
     exchanges.Refused(exchanges.Busy(limit)) -> TooManyPendingCalls(limit)
     exchanges.StreamEnded -> ConnectionClosed(Completed)
+    exchanges.StreamLost -> ClientClosed(Completed)
   }
-  Failed(reason, call)
+  Failed(reason, budget.correlation)
 }
 
 fn in_process_peer(

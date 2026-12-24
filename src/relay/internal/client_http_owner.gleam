@@ -8,8 +8,13 @@ import http_gun/cancellation.{type Token}
 import relay/internal/wait
 
 pub type Failure {
-  TimedOut
+  /// The time to open the request ran out.
+  OpeningExpired
+  /// The time of an established stream ran out.
+  StreamExpired
   Cancelled
+  /// The client was closed, or the process that connected it exited.
+  PeerClosed
   HeadersFailed
 }
 
@@ -36,7 +41,7 @@ type State {
   State(
     owner: Owner,
     caller: process.Monitor,
-    peer: Option(process.Monitor),
+    peer: Option(Pid),
     worker: Option(#(Pid, process.Monitor)),
     phase: Phase,
     opening_deadline: Int,
@@ -77,12 +82,14 @@ pub fn acquire(
       use token <- cancellation.with_token
       let commands = process.new_subject()
       let owner = Owner(commands, process.self(), token)
+      // Wakes the owner; `failure` looks at the peer itself.
+      let _ = option.map(peer, process.monitor)
       let worker =
         process.spawn(fn() { process.send(commands, Headers(rescue(headers))) })
       loop(State(
         owner,
         parent,
-        option.map(peer, process.monitor),
+        peer,
         Some(#(worker, process.monitor(worker))),
         Acquiring(reply),
         opening_deadline,
@@ -131,9 +138,14 @@ fn limit(state: State) -> wait.Limit {
 }
 
 fn failure(state: State) -> Option(Failure) {
+  let peer_closed =
+    option.map(state.peer, fn(pid) { !process.is_alive(pid) })
+    |> option.unwrap(False)
   case state.phase, wait.ended(limit(state)) {
     Stopped(reason), _ -> Some(reason)
-    _, Some(wait.Expired) -> Some(TimedOut)
+    _, _ if peer_closed -> Some(PeerClosed)
+    Streaming, Some(wait.Expired) -> Some(StreamExpired)
+    _, Some(wait.Expired) -> Some(OpeningExpired)
     _, Some(_) -> Some(Cancelled)
     _, None -> None
   }
@@ -177,19 +189,12 @@ fn receive(state: State) -> Nil {
     // `failure` tells why.
     Error(_) -> loop(state)
     Ok(Down(process.ProcessDown(monitor: monitor, ..))) ->
-      case monitor == state.caller, state.peer == Some(monitor), state.phase {
-        True, _, _ -> stop_worker(state.worker)
-        False, True, Acquiring(reply) -> {
-          stop_worker(state.worker)
-          process.send(reply, Error(Cancelled))
-        }
-        False, True, _ -> {
-          cancellation.cancel(state.owner.token)
-          loop(State(..state, phase: Stopped(Cancelled)))
-        }
-        False, False, Acquiring(reply) ->
+      case state.phase, state.worker {
+        _, worker if monitor == state.caller -> stop_worker(worker)
+        Acquiring(reply), Some(#(_, worker)) if monitor == worker ->
           process.send(reply, Error(HeadersFailed))
-        False, False, _ -> loop(state)
+        // The peer is gone, which `failure` tells.
+        _, _ -> loop(state)
       }
     Ok(Down(process.PortDown(..))) -> loop(state)
     Ok(LinkedExit(_)) -> loop(state)

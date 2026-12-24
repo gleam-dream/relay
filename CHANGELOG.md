@@ -7,6 +7,29 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Changed
 
+- **`client.Reason` has two new reasons, which say that the client itself has
+  ended.** `is_retryable` is `False` for both, so a loop that asks it stops.
+  Such a loop used to run without a pause, tens of thousands of times a second.
+  - `DeadlinePassed(evidence)`: the view's own `with_deadline` has passed. It
+    used to be `TimedOut`, which now means only a time limit of the
+    configuration. When both fall on the same moment, it is `DeadlinePassed`.
+  - `ClientClosed(evidence)`: the client was closed, or its stdio child, its
+    in-process runtime or the process that connected it is gone. It used to be
+    `ConnectionClosed`, or `Cancelled` for a call that `client.close` ended.
+
+  A match on `TimedOut`, `ConnectionClosed` or `Cancelled` for these cases still
+  compiles, and now falls to its `_` arm. The
+  [migration guide](docs/MIGRATION.md#a-client-that-has-ended-has-its-own-reasons)
+  shows what to change.
+
+- **For readers of logs and stored records:** `client.name` returns the new
+  identifiers `deadline_passed.*` and `client_closed.*`, each with `not_sent`,
+  `maybe_sent` or `completed`. A filter on `timed_out.*`, `connection_closed.*`
+  or `cancelled.*` no longer finds these failures. `client.describe_error` has a
+  new text for each. `client.kind` stays `Timeout` for a passed deadline. For a
+  closed client it is `Unreachable`, also for a call that `client.close` ended,
+  which was a `Cancellation`.
+
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
   annotations, so a tool may disappear after you upgrade.** Nothing reports
   a hidden tool. `call` and `call_discovered` refuse it with
@@ -31,8 +54,9 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   stream is cancelled when the process that opened it exits, on stdio and in
   process.
 - `next_notification` on a stream of an exited stdio child fails with
-  `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
-  the application closed reports the same; it used to say `NotSent`.
+  `ClientClosed(Completed)` instead of returning `Ok(None)`. A stream that
+  the application closed reports `ConnectionClosed(Completed)`; it used to say
+  `NotSent`.
 - **A stdio call that times out no longer closes the child.** Only that call
   ends, and the server is told. A child that hangs stays running, and
   each call waits out its own timeout. `client.close` closes the child's pipes
@@ -49,7 +73,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   then reports its end.
 - Output of a stdio child that is not MCP closes the connection at once, also
   while no call is running. A call in progress fails with `MalformedResponse`, as
-  before. Later calls fail with `ConnectionClosed(NotSent)`, and the new event
+  before. Later calls fail with `ClientClosed(NotSent)`, and the new event
   `telemetry.client_output_rejected_event` names the reason.
 - Listens that wait behind a stdio call count against `with_max_pending_calls`.
   One more fails with `TooManyPendingCalls`; before, only calls counted.
@@ -60,7 +84,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   to its end or closed, or its caller exits. Stdio does not limit how many such
   streams a client keeps.
 - A stdio call or listen that still waits for its turn at `client.close` fails
-  with `Cancelled(NotSent)`. It used to say `MaybeSent`.
+  with `ClientClosed(NotSent)`. It used to say `Cancelled(MaybeSent)`.
 - A stdio listen that waits for its acknowledgement no longer holds up calls.
 
 ### Fixed
@@ -91,7 +115,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   -(2^53 - 1) to 2^53 - 1 is refused with `InvalidArguments` before sending.
 
 - A stdio or in-process call after `close` fails at once with
-  `ConnectionClosed(NotSent)`. It used to wait for its timeout on stdio and to
+  `ClientClosed(NotSent)`. It used to wait for its timeout on stdio and to
   crash the caller in process.
 - Over HTTP, a request above 1 MiB fails with `InvalidArguments` and `NotSent`.
   It used to fail with `ResponseTooLarge`, although nothing was sent. HTTP Gun
