@@ -152,7 +152,7 @@ These need no code change in a Relay application, but a peer may notice them:
 **What changed.** `client.Reason` has two new reasons. Both say that no later call through the same client value can succeed:
 
 - `DeadlinePassed(evidence)`: the view's own deadline, set with `client.with_deadline`, has passed. When that deadline and the client's timeout fall on the same moment, this is the reason.
-- `ClientClosed(evidence)`: the client was closed, or its stdio child, its in-process runtime or the process that connected it is gone.
+- `ClientClosed(evidence)`: the client was closed, or its stdio child, its in-process runtime or its own connection pool is gone, or the process that connected it crashed or was killed. Over HTTP the client also closes when that process returns; a stdio or in-process client then goes on.
 
 `TimedOut` now means only a time limit of the configuration: the request, connect or listen timeout. `ConnectionClosed` means that the server or the network ended one request or stream.
 
@@ -171,13 +171,19 @@ After a listen timeout `is_retryable(error, idempotent: True)` stays `True`, so 
 
 **What to do.** Look for matches on `client.reason`. They still compile, but the failures below no longer reach them and fall to the `_` arm:
 
-| Failure                                                          | Before             | Now              |
-| ---------------------------------------------------------------- | ------------------ | ---------------- |
-| The view's deadline passed                                       | `TimedOut`         | `DeadlinePassed` |
-| A call or listen through a closed client                         | `ConnectionClosed` | `ClientClosed`   |
-| A call or listen after the stdio child exited, or while it exits | `ConnectionClosed` | `ClientClosed`   |
-| A stdio or in-process stream whose client closed or child exited | `ConnectionClosed` | `ClientClosed`   |
-| A call, or an HTTP stream, that `client.close` ended             | `Cancelled`        | `ClientClosed`   |
+| Failure                                                                           | Before             | Now                | Kind                                 |
+| --------------------------------------------------------------------------------- | ------------------ | ------------------ | ------------------------------------ |
+| The view's deadline passed                                                        | `TimedOut`         | `DeadlinePassed`   | `Timeout`, as before                 |
+| A call or listen through a closed client                                          | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A call or listen after the stdio child exited, or while it exits                  | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A call or listen after Relay closed a stdio child for invalid output              | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A stdio or in-process stream whose client closed or child exited                  | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A call, an opening `listen` or an HTTP stream that `client.close` ended           | `Cancelled`        | `ClientClosed`     | `Cancellation` becomes `Unreachable` |
+| A call or stream that was open when your own HTTP Gun client stopped or restarted | `Cancelled`        | `ConnectionClosed` | `Cancellation` becomes `Unreachable` |
+
+The call during which a stdio child wrote invalid output still fails with `MalformedResponse`.
+
+Your own `client.close` gives `ClientClosed` to everything it ends. A program that connects again after `ClientClosed`, or after the kind `Unreachable`, would therefore also do so while it shuts down. Connect again only when your program did not close the client:
 
 ```gleam
 // Before
@@ -190,7 +196,8 @@ case client.reason(error) {
 // After
 case client.reason(error) {
   client.TimedOut(_) | client.DeadlinePassed(_) -> report_late()
-  client.ConnectionClosed(_) | client.ClientClosed(_) -> connect_again()
+  client.ConnectionClosed(_) -> connect_again()
+  client.ClientClosed(_) if !shutting_down -> connect_again()
   _ -> Error(error)
 }
 ```

@@ -5,8 +5,11 @@
 import gleam/erlang/process
 import gleam/int
 import gleam/list
+import gleam/otp/static_supervisor
 import gleam/time/duration
+import http_gun
 import http_gun/cancellation
+import http_gun/config as gun_config
 import http_gun/deadline
 import json/blueprint/codec
 import relay/client
@@ -65,12 +68,16 @@ fn on_each_transport(test_with: fn(Transport) -> Nil) -> Nil {
 
 fn with_http(run: fn(client.Config) -> Nil) -> Nil {
   let assert Ok(listener) = http.start(http.new(slow_server()))
+  run(config_of(listener))
+  http.stop(listener)
+}
+
+fn config_of(listener: http.Handler(a)) -> client.Config {
   let assert Ok(config) =
     client.http(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
-  run(config)
-  http.stop(listener)
+  config
 }
 
 /// The reason of every attempt of a program that tries again for as long as
@@ -215,32 +222,199 @@ pub fn reason_names_the_limit_that_ended_the_call_test() {
   assert limited(config, 300, 300) == client.DeadlinePassed(client.MaybeSent)
 }
 
-// HTTP Gun may tell the reader that its client stopped before the owner of the
-// request hears of it, so this runs many times.
-pub fn http_stream_of_a_closed_client_says_so_test() {
-  use config <- with_http
-  use _ <- list.each(list.repeat(Nil, 50))
-  let assert Ok(peer) = client.connect(config)
-  let assert Ok(stream) = listen(peer)
-  let _ = process.spawn(fn() { client.close(peer) })
-  let error = end_of(stream)
-  assert client.reason(error) == client.ClientClosed(client.MaybeSent)
+/// Why a call ended that was interrupted once its handler had begun. `connect`
+/// also returns the interruption.
+fn interrupted_call(
+  connect: fn(client.Config) -> #(client.Client, fn() -> Nil),
+) -> client.Error {
+  let begun = process.new_subject()
+  let handler = fn(ms) {
+    process.send(begun, Nil)
+    process.sleep(ms)
+    Ok("done")
+  }
+  let assert Ok(listener) =
+    http.start(http.new(server.new([tool.handle(slow(), handler)])))
+  let #(peer, interrupt) = connect(config_of(listener))
+  let ended = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(ended, client.call(peer, slow(), 1500))
+    })
+  let assert Ok(Nil) = process.receive(begun, 2000)
+  interrupt()
+  let assert Ok(Error(error)) = process.receive(ended, 2000)
+  http.stop(listener)
+  error
 }
 
-pub fn client_whose_connecting_process_exited_is_closed_test() {
+fn connected(config: client.Config) -> client.Client {
+  let assert Ok(peer) = client.connect(config)
+  peer
+}
+
+pub fn http_request_of_a_closed_client_says_so_test() {
+  let error =
+    interrupted_call(fn(config) {
+      let peer = connected(config)
+      #(peer, fn() { client.close(peer) })
+    })
+  assert client.reason(error) == client.ClientClosed(client.MaybeSent)
+
   use config <- with_http
+  let peer = connected(config)
+  let assert Ok(stream) = listen(peer)
+  client.close(peer)
+  assert client.reason(end_of(stream)) == client.ClientClosed(client.MaybeSent)
+}
+
+fn loopback() -> gun_config.Config {
+  gun_config.default() |> gun_config.allow_loopback
+}
+
+// A supervisor starts the HTTP Gun client again, so only the requests on it end.
+pub fn restart_of_the_applications_http_client_ends_only_its_requests_test() {
+  let name = process.new_name("ended_client_test")
+  let assert Ok(supervisor) =
+    static_supervisor.new(static_supervisor.OneForOne)
+    |> static_supervisor.add(http_gun.supervised(loopback(), name))
+    |> static_supervisor.start
+  let borrowed = fn(config) {
+    connected(client.with_http_client(config, http_gun.named(name)))
+  }
+  let restart = fn() {
+    let assert Ok(pid) = process.named(name)
+    process.kill(pid)
+  }
+  let lost = client.ConnectionClosed(client.MaybeSent)
+  let error = interrupted_call(fn(config) { #(borrowed(config), restart) })
+  assert client.reason(error) == lost
+  assert client.is_retryable(error, idempotent: True)
+
+  await_restart(name)
+  use config <- with_http
+  let peer = borrowed(config)
+  let assert Ok(stream) = listen(peer)
+  restart()
+  assert client.reason(end_of(stream)) == lost
+  await_restart(name)
+  let assert Ok(_) = client.discover(peer)
+  process.send_exit(supervisor.pid)
+}
+
+fn await_restart(name: process.Name(a)) -> Nil {
+  case process.named(name) {
+    Ok(_) -> Nil
+    Error(Nil) -> {
+      process.sleep(10)
+      await_restart(name)
+    }
+  }
+}
+
+@external(erlang, "relay_race_ffi", "links")
+fn links() -> List(process.Pid)
+
+// The connecting process outlives the connection pool that Relay started, and
+// nothing starts that pool again.
+pub fn death_of_relays_own_http_client_closes_the_client_test() {
+  process.trap_exits(True)
+  let error =
+    interrupted_call(fn(config) {
+      let before = links()
+      let peer = connected(config)
+      let assert [pool] =
+        list.filter(links(), fn(pid) { !list.contains(before, pid) })
+      #(peer, fn() { process.kill(pool) })
+    })
+  assert client.reason(error) == client.ClientClosed(client.MaybeSent)
+  process.trap_exits(False)
+}
+
+pub fn read_of_a_closed_subscription_says_cancelled_test() {
+  use config <- with_http
+  let assert Ok(gun) = http_gun.start(loopback())
+  use config <- list.each([config, client.with_http_client(config, gun)])
+  let peer = connected(config)
+  let assert Ok(stream) = listen(peer)
+  client.close_subscription(stream)
+  assert client.reason(end_of(stream)) == client.Cancelled(client.MaybeSent)
+  client.close(peer)
+}
+
+/// A client whose connecting process has ended, by itself or killed.
+fn orphan(transport: Transport, killed: Bool) -> client.Client {
   let peers = process.new_subject()
   let connector =
     process.spawn_unlinked(fn() {
-      let assert Ok(peer) = client.connect(config)
-      process.send(peers, peer)
-      process.sleep_forever()
+      process.send(peers, transport.connect())
+      case killed {
+        True -> process.sleep_forever()
+        False -> Nil
+      }
     })
   let assert Ok(peer) = process.receive(peers, 2000)
   process.kill(connector)
   process.sleep(200)
-  stops_at_once(peer, "no connector", client.ClientClosed(client.NotSent))
+  peer
 }
+
+pub fn client_whose_connecting_process_was_killed_is_closed_test() {
+  use transport <- on_each_transport
+  orphan(transport, True)
+  |> stops_at_once(transport.name, client.ClientClosed(client.NotSent))
+}
+
+pub fn client_whose_connecting_process_returned_is_closed_only_over_http_test() {
+  use transport <- on_each_transport
+  let peer = orphan(transport, False)
+  case transport.name {
+    "http" -> stops_at_once(peer, "http", client.ClientClosed(client.NotSent))
+    name -> {
+      let assert Ok(_) = listen(peer) as name
+      client.close(peer)
+    }
+  }
+}
+
+pub fn ended_client_computes_no_headers_test() {
+  use config <- with_http
+  let computed = process.new_subject()
+  let peer =
+    config
+    |> client.with_headers(fn() {
+      process.send(computed, Nil)
+      []
+    })
+    |> connected
+  client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
+  |> stops_at_once("deadline", client.DeadlinePassed(client.NotSent))
+  client.close(peer)
+  stops_at_once(peer, "closed", client.ClientClosed(client.NotSent))
+  assert process.receive(computed, 100) == Error(Nil)
+}
+
+// The host takes the connection and never answers the TLS handshake.
+pub fn connect_timeout_is_not_the_deadline_of_the_view_test() {
+  let #(port, stop) = silent_listener()
+  let assert Ok(config) =
+    client.http("https://127.0.0.1:" <> int.to_string(port) <> "/")
+  let peer =
+    config
+    |> client.with_connect_timeout(duration.milliseconds(100))
+    |> connected
+  let view = client.with_deadline(peer, deadline.after(duration.seconds(5)))
+  let ended = client.TimedOut(client.NotSent)
+  let assert Error(error) = client.discover(view)
+  assert client.reason(error) == ended
+  let assert Error(error) = listen(view)
+  assert client.reason(error) == ended
+  client.close(peer)
+  stop()
+}
+
+@external(erlang, "relay_race_ffi", "silent_listener")
+fn silent_listener() -> #(Int, fn() -> Nil)
 
 // The request's timeout bounds only the opening of a stream.
 pub fn stream_that_outlives_the_timeout_ends_by_its_deadline_test() {

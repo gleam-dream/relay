@@ -1,6 +1,7 @@
 //// Owns one HTTP client's header acquisition and opening budget. The caller
 //// retains its HTTP Gun body; this process supplies only cancellation.
 
+import gleam/bool
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/option.{type Option, None, Some}
 import gleam/result
@@ -10,8 +11,6 @@ import relay/internal/wait
 pub type Failure {
   /// The time to open the request ran out.
   OpeningExpired
-  /// The time of an established stream ran out.
-  StreamExpired
   Cancelled
   /// The client was closed, or the process that connected it exited.
   PeerClosed
@@ -45,7 +44,6 @@ type State {
     worker: Option(#(Pid, process.Monitor)),
     phase: Phase,
     opening_deadline: Int,
-    stream_deadline: Option(Int),
     cancellation: Option(Token),
   )
 }
@@ -69,7 +67,6 @@ pub fn peer_lifetime() -> Pid {
 pub fn acquire(
   headers: fn() -> List(#(String, String)),
   opening_deadline: Int,
-  stream_deadline: Option(Int),
   cancellation: Option(Token),
   peer: Option(Pid),
 ) -> Result(#(List(#(String, String)), Owner), Failure) {
@@ -84,18 +81,21 @@ pub fn acquire(
       let owner = Owner(commands, process.self(), token)
       // Wakes the owner; `failure` looks at the peer itself.
       let _ = option.map(peer, process.monitor)
+      let state =
+        State(
+          owner,
+          parent,
+          peer,
+          None,
+          Acquiring(reply),
+          opening_deadline,
+          cancellation,
+        )
+      // No headers are computed for a call that has already ended.
+      use <- bool.lazy_guard(failure(state) != None, fn() { loop(state) })
       let worker =
         process.spawn(fn() { process.send(commands, Headers(rescue(headers))) })
-      loop(State(
-        owner,
-        parent,
-        peer,
-        Some(#(worker, process.monitor(worker))),
-        Acquiring(reply),
-        opening_deadline,
-        stream_deadline,
-        cancellation,
-      ))
+      loop(State(..state, worker: Some(#(worker, process.monitor(worker)))))
     })
   wait.for(reply, from: pid, limit: wait.unlimited, sending: fn() { Nil })
   |> result.unwrap(Error(HeadersFailed))
@@ -130,8 +130,8 @@ fn ask(
 
 fn limit(state: State) -> wait.Limit {
   case state.phase {
-    Streaming -> wait.Limit(state.stream_deadline, state.cancellation)
-    Stopped(_) -> wait.unlimited
+    // HTTP Gun keeps the deadline and the token of an established stream.
+    Streaming | Stopped(_) -> wait.unlimited
     Acquiring(_) | Opening ->
       wait.Limit(Some(state.opening_deadline), state.cancellation)
   }
@@ -144,7 +144,6 @@ fn failure(state: State) -> Option(Failure) {
   case state.phase, wait.ended(limit(state)) {
     Stopped(reason), _ -> Some(reason)
     _, _ if peer_closed -> Some(PeerClosed)
-    Streaming, Some(wait.Expired) -> Some(StreamExpired)
     _, Some(wait.Expired) -> Some(OpeningExpired)
     _, Some(_) -> Some(Cancelled)
     _, None -> None

@@ -500,10 +500,12 @@ pub type Reason {
   Cancelled(evidence: Evidence)
   /// The server or the network ended this request or stream.
   ConnectionClosed(evidence: Evidence)
-  /// The client was closed, or what it was connected to is gone for good: its
-  /// stdio child, its in-process runtime or the process that connected it.
-  /// `connect` again. An HTTP Gun client given with `with_http_client` can come
-  /// back under its supervisor, so its end is `ConnectionClosed`.
+  /// The client was closed, by `close` or because what it needs is gone for
+  /// good: its stdio child, its in-process runtime, the connection pool that
+  /// Relay started, or the process that connected it (see `connect`). Unless you
+  /// closed it yourself, `connect` again. An HTTP Gun client given with
+  /// `with_http_client` can come back under its supervisor, so its end is
+  /// `ConnectionClosed`.
   ClientClosed(evidence: Evidence)
   ResponseTooLarge(limit: Int)
   TooManyPendingCalls(limit: Int)
@@ -887,7 +889,10 @@ fn valid_environment(variables: List(#(String, String))) -> Bool {
 
 /// Validates the configuration and connects: starts the HTTP client, the
 /// stdio child or the in-process runtime. The connection is linked to the
-/// calling process.
+/// calling process: when that process crashes or is killed, the client is
+/// closed. When that process returns, an HTTP client is closed too, and a stdio
+/// or in-process client goes on until `close`. A client on a caller's HTTP Gun
+/// client (`with_http_client`) is not linked.
 pub fn connect(config: Config) -> Result(Client, Error) {
   use config <- result.try(validate(config))
   use peer <- result.try(case config.target {
@@ -1085,23 +1090,10 @@ fn http_peer(
     False -> http.Http
   }
   let acquire = fn(budget: Budget) {
-    let closed = case lifetime {
-      Some(pid) -> !process.is_alive(pid)
-      None -> False
-    }
-    use Nil <- result.try(case closed {
-      True -> Error(Failed(ClientClosed(NotSent), budget.correlation))
-      False -> Ok(Nil)
-    })
     let headers = option.unwrap(config.headers, fn() { [] })
-    let stream_deadline =
-      option.map(budget.deadline, fn(at) {
-        monotonic_ms() + ms(deadline.remaining(at))
-      })
     http_owner.acquire(
       headers,
       budget.opening_deadline,
-      stream_deadline,
       budget.cancellation,
       lifetime,
     )
@@ -1191,7 +1183,7 @@ fn http_peer(
           },
         )
       let stopped = http_owner.finish(owner)
-      result.map_error(outcome, owned_failure(_, stopped, budget))
+      result.map_error(outcome, owned_failure(_, stopped, owned, budget))
     },
     listen: fn(out, budget) {
       use #(headers, owner) <- result.try(acquire(budget))
@@ -1208,12 +1200,18 @@ fn http_peer(
           Error(owned_failure(
             gun_failure(failure, whole),
             http_owner.finish(owner),
+            owned,
             budget,
           ))
         Ok(response) ->
           case response.status {
             200 ->
-              owned_stream(sse_stream(response.body, whole), owner, budget)
+              owned_stream(
+                sse_stream(response.body, whole),
+                owner,
+                owned,
+                budget,
+              )
               |> first_event(budget)
             status -> {
               let collected = body.collect(response.body, budget.max_bytes)
@@ -1233,6 +1231,7 @@ fn http_peer(
                   Error(owned_failure(
                     gun_failure(failure, whole),
                     stopped,
+                    owned,
                     budget,
                   ))
               }
@@ -1260,25 +1259,26 @@ fn owner_reason(
 ) -> Reason {
   case failure {
     http_owner.OpeningExpired -> budget.expired(evidence)
-    http_owner.StreamExpired -> DeadlinePassed(evidence)
     http_owner.Cancelled -> Cancelled(evidence)
     http_owner.PeerClosed -> ClientClosed(evidence)
     http_owner.HeadersFailed -> InvalidConfig(Headers)
   }
 }
 
-// HTTP Gun reports that a request was cancelled or its client stopped; the
-// owner knows why.
+// HTTP Gun reports that a request was cancelled or that its client stopped. When
+// the owner had a cause to end the request, that is the reason.
 fn owned_failure(
   error: Error,
   stopped: Option(http_owner.Failure),
+  owned: Bool,
   budget: Budget,
 ) -> Error {
   let reason = case error.reason, stopped {
-    Cancelled(evidence), Some(failure) ->
-      owner_reason(failure, evidence, budget)
-    ConnectionClosed(evidence), Some(http_owner.PeerClosed) ->
-      ClientClosed(evidence)
+    Cancelled(evidence), Some(failure)
+    | ClientClosed(evidence), Some(failure)
+    -> owner_reason(failure, evidence, budget)
+    // The application's supervisor can start its HTTP Gun client again.
+    ClientClosed(evidence), None if !owned -> ConnectionClosed(evidence)
     reason, _ -> reason
   }
   Failed(reason, error.correlation)
@@ -1305,6 +1305,7 @@ fn first_event(
 fn owned_stream(
   stream: Stream,
   owner: http_owner.Owner,
+  owned: Bool,
   budget: Budget,
 ) -> Stream {
   Stream(
@@ -1313,7 +1314,7 @@ fn owned_stream(
         Ok(event) -> Ok(event)
         Error(error) -> {
           stream.close()
-          Error(owned_failure(error, http_owner.finish(owner), budget))
+          Error(owned_failure(error, http_owner.finish(owner), owned, budget))
         }
       }
     },
@@ -1342,25 +1343,24 @@ fn gun_failure(failure: gun_error.Failure, budget: Budget) -> Error {
     gun_error.MaybeSent -> MaybeSent
   }
   use <- option.lazy_unwrap(request_too_large(failure, call))
-  case gun_error.kind(failure) {
-    gun_error.InvalidInput -> Failed(InvalidConfig(Headers), call)
-    gun_error.Refused -> Failed(Refused, call)
-    gun_error.TimedOut ->
-      case gun_error.reason(failure) {
-        gun_error.DeadlineExceeded -> Failed(budget.expired(evidence), call)
-        // HTTP Gun's own connect or idle timeout.
-        _ -> Failed(TimedOut(evidence), call)
-      }
-    gun_error.TooLarge -> Failed(ResponseTooLarge(budget.max_bytes), call)
-    gun_error.CancelledLocally -> Failed(Cancelled(evidence), call)
-    gun_error.Network ->
-      case evidence {
-        NotSent -> Failed(ConnectFailed, call)
-        _ -> Failed(ConnectionClosed(evidence), call)
-      }
-    gun_error.Unavailable | gun_error.Misuse | gun_error.Playback ->
-      Failed(ConnectionClosed(evidence), call)
+  let reason = case gun_error.kind(failure), gun_error.reason(failure) {
+    // The HTTP Gun client stopped before the request or during it.
+    _, gun_error.ClientClosed | _, gun_error.Closed -> ClientClosed(evidence)
+    _, gun_error.DeadlineExceeded -> budget.expired(evidence)
+    gun_error.InvalidInput, _ -> InvalidConfig(Headers)
+    gun_error.Refused, _ -> Refused
+    // HTTP Gun's own connect or idle timeout.
+    gun_error.TimedOut, _ -> TimedOut(evidence)
+    gun_error.TooLarge, _ -> ResponseTooLarge(budget.max_bytes)
+    gun_error.CancelledLocally, _ -> Cancelled(evidence)
+    gun_error.Network, _ if evidence == NotSent -> ConnectFailed
+    gun_error.Network, _
+    | gun_error.Unavailable, _
+    | gun_error.Misuse, _
+    | gun_error.Playback, _
+    -> ConnectionClosed(evidence)
   }
+  Failed(reason, call)
 }
 
 // HTTP Gun refuses a request over its limits before it connects.
@@ -1702,7 +1702,6 @@ fn exchange_failure(failure: exchanges.Failure, budget: Budget) -> Error {
     case cause {
       exchanges.OutOfTime -> budget.expired(evidence)
       exchanges.GivenUp -> Cancelled(evidence)
-      exchanges.Unanswered -> ConnectionClosed(evidence)
       // A peer that broke the protocol was closed.
       exchanges.Closed | exchanges.Violated(_) -> ClientClosed(evidence)
     }
@@ -1772,24 +1771,25 @@ type FromRuntime {
 
 fn runtime_reader() -> exchanges.Reader(ExchangeId, FromRuntime) {
   exchanges.Reader(fn(output) {
-    let event = case output {
-      Produced(runtime.OutputClose(exchange)) -> exchanges.Finished(exchange)
+    let events = case output {
       Produced(runtime.OutputWrite(exchange, frame)) ->
         case v2026.is_response_frame(frame) {
-          True -> exchanges.Answer(exchange, frame)
-          False -> exchanges.Notification(exchange, frame)
+          True -> [exchanges.Answer(exchange, frame)]
+          False -> [exchanges.Notification(exchange, frame)]
         }
-      NotAdmitted(exchange, runtime.TooManyLiveExchanges(limit: limit, ..)) ->
-        exchanges.Rejected(exchange, exchanges.Busy(limit))
+      NotAdmitted(exchange, runtime.TooManyLiveExchanges(limit: limit, ..)) -> [
+        exchanges.Rejected(exchange, exchanges.Busy(limit)),
+      ]
       NotAdmitted(exchange, runtime.FrameTooLarge(..))
-      | NotAdmitted(exchange, runtime.FrameTooDeep(..)) ->
-        exchanges.Rejected(exchange, exchanges.TooLarge)
-      // The runtime says this to a sender it no longer serves; its exit tells
-      // the owner the same.
-      NotAdmitted(exchange, runtime.RuntimeStopped) ->
-        exchanges.Finished(exchange)
+      | NotAdmitted(exchange, runtime.FrameTooDeep(..)) -> [
+        exchanges.Rejected(exchange, exchanges.TooLarge),
+      ]
+      // An exchange closes after its answer, or because this client ended it.
+      // A runtime refuses as stopped only once this client closed it.
+      Produced(runtime.OutputClose(_))
+      | NotAdmitted(_, runtime.RuntimeStopped) -> []
     }
-    #([event], runtime_reader())
+    #(events, runtime_reader())
   })
 }
 

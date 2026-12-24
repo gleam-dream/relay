@@ -48,8 +48,6 @@ pub type Cause {
   GivenUp
   /// The client was closed or its peer is gone, so nothing can be sent again.
   Closed
-  /// The peer ended the exchange without an answer.
-  Unanswered
   /// The peer broke the protocol, or sent more than a stream keeps.
   Violated(detail: String)
 }
@@ -94,8 +92,6 @@ pub type Event(key) {
   Answer(exchange: key, frame: BitArray)
   /// A frame that leaves its exchange open.
   Notification(exchange: key, frame: BitArray)
-  /// The peer ended the exchange.
-  Finished(exchange: key)
   /// The peer broke the protocol; nothing it sends can be trusted any more.
   Broken(detail: String)
 }
@@ -538,14 +534,6 @@ fn receive(state: State(key, input), event: Event(key)) -> State(key, input) {
         Unread(..) | Reading(..) -> deliver(state, key, exchange, frame)
         // Progress of a call, which the client does not report.
         Sent(Call, _) | Over(..) -> state
-      }
-    }
-    Finished(key) -> {
-      use exchange <- known(state, key)
-      case exchange.phase {
-        Sent(_, asker) ->
-          settle(state, key, exchange, asker, Error(Ended(Unanswered)))
-        Unread(..) | Reading(..) | Over(..) -> finish(state, key, StreamEnded)
       }
     }
   }

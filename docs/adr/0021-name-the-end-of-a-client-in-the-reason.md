@@ -6,8 +6,9 @@
 
 A `client.Error` says in its reason when the client value itself has ended:
 `DeadlinePassed` for the view's own deadline, `Cancelled` for its token, and
-`ClientClosed` for a client that was closed or whose stdio child, in-process
-runtime or connecting process is gone. `is_retryable` is `False` for the three,
+`ClientClosed` for a client that was closed, or that lost for good what it
+needs: its stdio child, its in-process runtime, the connection pool that Relay
+started, or the process that connected it. `is_retryable` is `False` for the three,
 whatever the evidence. `TimedOut` and `ConnectionClosed` are left for ends after
 which a new call can succeed.
 
@@ -47,7 +48,10 @@ Other shapes were considered:
   compiles and falls to its `_` arm. The migration guide lists them.
 - With an HTTP Gun client from the application, two ends stay retryable. Relay
   cannot read a deadline set on that client. HTTP Gun reports a stopped client
-  like one that its supervisor is restarting.
+  like one that its supervisor is restarting, so Relay says `ConnectionClosed`.
+- A process that connected a client and then returns closes it only over HTTP. A
+  stdio or in-process client is linked to that process, and a link does not carry
+  a normal exit, so it goes on until `close`.
 
 ## Verification
 

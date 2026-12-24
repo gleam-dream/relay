@@ -14,13 +14,20 @@ This file starts after Relay 0.5.1. For earlier versions, see the
     used to be `TimedOut`, which now means only a time limit of the
     configuration. When both fall on the same moment, it is `DeadlinePassed`.
   - `ClientClosed(evidence)`: the client was closed, or its stdio child, its
-    in-process runtime or the process that connected it is gone. It used to be
-    `ConnectionClosed`, or `Cancelled` for a call that `client.close` ended.
+    in-process runtime or its own connection pool is gone, or the process that
+    connected it crashed. Over HTTP, that process returning also closes the
+    client. It used to be `ConnectionClosed`, or `Cancelled` for a call or an
+    opening `listen` that `client.close` ended.
 
   A match on `TimedOut`, `ConnectionClosed` or `Cancelled` for these cases still
   compiles, and now falls to its `_` arm. The
   [migration guide](docs/MIGRATION.md#a-client-that-has-ended-has-its-own-reasons)
   shows what to change.
+
+- With your own HTTP Gun client (`client.with_http_client`), a call or a stream
+  that was open when that client stopped or restarted now fails with
+  `ConnectionClosed(MaybeSent)`. It used to be `Cancelled(MaybeSent)`, which is
+  never retryable, although the next call can succeed.
 
 - **For readers of logs and stored records:** `client.name` returns the new
   identifiers `deadline_passed.*` and `client_closed.*`, each with `not_sent`,
