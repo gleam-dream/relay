@@ -272,6 +272,16 @@ fn loopback() -> gun_config.Config {
   gun_config.default() |> gun_config.allow_loopback
 }
 
+// The rules of the application's HTTP client refuse loopback, and they do not
+// change by themselves.
+pub fn loop_through_a_client_that_refuses_the_host_stops_test() {
+  use config <- with_http
+  let assert Ok(gun) = http_gun.start(gun_config.default())
+  let peer = connected(client.with_http_client(config, gun))
+  stops_at_once(peer, "refused host", client.Refused)
+  http_gun.stop(gun)
+}
+
 // A supervisor starts the HTTP Gun client again, so only the requests on it end.
 pub fn restart_of_the_applications_http_client_ends_only_its_requests_test() {
   let name = process.new_name("ended_client_test")

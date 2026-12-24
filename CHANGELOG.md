@@ -29,6 +29,12 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   `ConnectionClosed(MaybeSent)`. It used to be `Cancelled(MaybeSent)`, which is
   never retryable, although the next call can succeed.
 
+- **`is_retryable` is `False` for `Refused`,** also for an idempotent call. The
+  client's own destination policy refused the host, and it does not change by
+  itself. It used to be `True`. When the policy refused an address that the
+  host's name resolved to, a later attempt may get another address: match
+  `Refused` to try again in that case.
+
 - **For readers of logs and stored records:** `client.name` returns the new
   identifiers `deadline_passed.*` and `client_closed.*`, each with `not_sent`,
   `maybe_sent` or `completed`. A filter on `timed_out.*`, `connection_closed.*`

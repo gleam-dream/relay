@@ -220,6 +220,14 @@ case client.is_retryable(error, idempotent: False) {
 
 `client.name` returns `deadline_passed.*` and `client_closed.*` for the new reasons. Change log filters and alerts that look for `timed_out.*`, `connection_closed.*` or `cancelled.*`.
 
+**A refused host is no longer retryable.** The reason and its kind stay the same, and only the answer of `is_retryable` changes:
+
+| Failure                                                     | Reason    | `is_retryable` before | `is_retryable` now |
+| ----------------------------------------------------------- | --------- | --------------------- | ------------------ |
+| The HTTP client's own destination policy refused the server | `Refused` | `True`                | `False`            |
+
+The policy does not change by itself, so the same call is refused again. When the policy refused an address that the host's name resolved to, a later attempt may get another address and succeed. If your program wants to try that, match `client.Refused` and limit the attempts.
+
 **Two limits with your own HTTP Gun client.** With `client.with_http_client`, `is_retryable` can stay `True` although the HTTP Gun client has ended:
 
 - A deadline that you set on the HTTP Gun client itself is reported as `TimedOut`, because Relay cannot read it. Set the deadline with `client.with_deadline` instead.

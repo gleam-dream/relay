@@ -485,7 +485,10 @@ pub type Reason {
   InvalidConfig(field: ConfigField)
   /// The connection or the child process could not be established.
   ConnectFailed
-  /// The HTTP client's destination policy refused the host.
+  /// The HTTP client's destination policy refused the host. `is_retryable` is
+  /// `False`, because the policy does not change by itself. When the policy
+  /// refused an address that the host's name resolved to, a later attempt may
+  /// get another address and succeed; your program decides whether to try.
   Refused
   /// A time limit of the configuration ended the call or the stream: the
   /// request, connect or listen timeout. A new call gets a new limit.
@@ -589,8 +592,8 @@ pub type Kind {
 
 /// The closed classification of an error, for example to choose a status or a
 /// message. It does not say whether to send the request again: a passed
-/// deadline is a `Timeout` and a closed client is `Unreachable`, and neither
-/// can succeed again. Ask `is_retryable`.
+/// deadline is a `Timeout`, a closed client and a refused host are
+/// `Unreachable`, and none of them is retryable. Ask `is_retryable`.
 pub fn kind(error: Error) -> Kind {
   case error.reason {
     InvalidConfig(_) -> Configuration
@@ -635,11 +638,13 @@ pub fn evidence(error: Error) -> Evidence {
 }
 
 /// Whether sending the same request again through the same client is safe and
-/// may succeed: always for a failure that sent nothing, for a lost connection
-/// or a timeout only when the operation is idempotent, and for HTTP 429 and
-/// 503. Never after `Cancelled`, `DeadlinePassed` or `ClientClosed`, because the
-/// client value itself has ended, so a loop that asks this stops there. It
-/// does not wait or count: the pause and the number of attempts are yours.
+/// may succeed: for a failed connection, too many pending calls, and HTTP 429
+/// and 503; for a lost connection or a timeout when nothing was sent or the
+/// operation is idempotent. Never after `Cancelled`, `DeadlinePassed` or
+/// `ClientClosed`, because the client value itself has ended, nor after
+/// `Refused`, because the client's own policy refuses the host, so a loop that
+/// asks this stops there. It does not wait or count: the pause and the number
+/// of attempts are yours.
 ///
 /// Two ends of an HTTP Gun client given with `with_http_client` stay retryable,
 /// because Relay cannot tell them from passing ones: a deadline set on that
@@ -655,11 +660,12 @@ pub fn is_retryable(error: Error, idempotent idempotent: Bool) -> Bool {
   // Every reason is named, so that a new one has to be decided here.
   case error.reason {
     TimedOut(evidence) | ConnectionClosed(evidence) -> unless_received(evidence)
-    ConnectFailed | Refused | TooManyPendingCalls(_) -> True
+    ConnectFailed | TooManyPendingCalls(_) -> True
     HttpStatus(status, _) -> status == 429 || status == 503
     Cancelled(_)
     | DeadlinePassed(_)
     | ClientClosed(_)
+    | Refused
     | InvalidConfig(_)
     | ResponseTooLarge(_)
     | RpcError(..)
