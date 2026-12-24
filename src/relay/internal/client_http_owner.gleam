@@ -54,8 +54,9 @@ type State {
 fn rescue(run: fn() -> a) -> Result(a, String)
 
 /// Starts the HTTP Gun client that Relay owns, and the process that stands for
-/// it: linked to both, it ends with the client or the connecting process, and
-/// passes a crash of one on to the other.
+/// it. That process ends at `close_peer`, or when the HTTP Gun client or the
+/// connecting process ends, and it always stops the HTTP Gun client first. A
+/// crash of the HTTP Gun client still reaches the connecting process.
 pub fn start_peer(
   settings: gun_config.Config,
 ) -> Result(#(http_gun.Client, Pid), http_gun.StartError) {
@@ -65,18 +66,21 @@ pub fn start_peer(
       process.trap_exits(True)
       let started = http_gun.start(settings)
       process.send(reply, started)
-      use _ <- result.map(started)
+      use gun <- result.map(started)
       let exit =
         process.new_selector()
         |> process.select_trapped_exits(fn(exit) { exit })
         |> process.selector_receive_forever
+      http_gun.stop(gun)
       use <- bool.guard(exit.reason == process.Normal, Nil)
       process.kill(process.self())
     })
-  process.receive_forever(reply) |> result.map(fn(gun) { #(gun, pid) })
+  wait.for(reply, from: pid, limit: wait.unlimited, sending: fn() { Nil })
+  |> result.unwrap(Error(http_gun.StartFailed))
+  |> result.map(fn(gun) { #(gun, pid) })
 }
 
-/// Ends the peer without a crash, and returns when it is gone.
+/// Closes the client, and returns when nothing of it is left.
 pub fn close_peer(pid: Pid) -> Nil {
   ended(pid, fn() { process.send_exit(pid) })
 }

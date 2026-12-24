@@ -130,6 +130,9 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A stdio or in-process call after `close` fails at once with
   `ClientClosed(NotSent)`. It used to wait for its timeout on stdio and to
   crash the caller in process.
+- When the process that connected an HTTP client returns without `client.close`,
+  the connection pool that Relay started now stops. It used to run until the
+  node stopped.
 - Over HTTP, a request above 1 MiB fails with `InvalidArguments` and `NotSent`.
   It used to fail with `ResponseTooLarge`, although nothing was sent. HTTP Gun
   sets this limit; raise it with a client of your own and

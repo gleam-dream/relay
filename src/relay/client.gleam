@@ -1246,13 +1246,8 @@ fn http_peer(
       }
     },
     close: fn() {
-      case lifetime {
-        Some(pid) -> {
-          http_owner.close_peer(pid)
-          http_gun.stop(gun)
-        }
-        None -> Nil
-      }
+      let _ = option.map(lifetime, http_owner.close_peer)
+      Nil
     },
   ))
 }

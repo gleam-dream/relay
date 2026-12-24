@@ -337,15 +337,18 @@ pub fn death_of_relays_own_http_client_closes_the_client_test() {
   process.trap_exits(True)
   let error =
     interrupted_call(fn(config) {
-      let #(peer, pool) = with_pool(config)
+      let #(peer, pool, _) = with_pool(config)
       #(peer, fn() { process.kill(pool) })
     })
   assert client.reason(error) == client.ClientClosed(client.MaybeSent)
   process.trap_exits(False)
 }
 
-/// A client and the connection pool that Relay started for it.
-fn with_pool(config: client.Config) -> #(client.Client, process.Pid) {
+/// A client, the connection pool that Relay started for it, and the process that
+/// stands for the client.
+fn with_pool(
+  config: client.Config,
+) -> #(client.Client, process.Pid, process.Pid) {
   let before = links_of(process.self())
   let peer = connected(config)
   let assert [lifetime] =
@@ -354,13 +357,13 @@ fn with_pool(config: client.Config) -> #(client.Client, process.Pid) {
     })
   let assert [pool] =
     list.filter(links_of(lifetime), fn(pid) { pid != process.self() })
-  #(peer, pool)
+  #(peer, pool, lifetime)
 }
 
 pub fn death_of_relays_own_http_client_ends_the_wait_for_headers_test() {
   process.trap_exits(True)
   let begun = process.new_subject()
-  let #(peer, pool) = with_pool(blocking_headers(begun))
+  let #(peer, pool, _) = with_pool(blocking_headers(begun))
   let ended = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() { process.send(ended, client.discover(peer)) })
@@ -399,15 +402,9 @@ fn blocking_headers(begun: process.Subject(Nil)) -> client.Config {
 }
 
 pub fn crash_of_relays_own_http_client_reaches_the_connecting_process_test() {
-  let pools = process.new_subject()
   let assert Ok(config) = client.http("http://127.0.0.1:9/")
-  let connector =
-    process.spawn_unlinked(fn() {
-      process.send(pools, with_pool(config).1)
-      process.sleep_forever()
-    })
+  let #(#(_, pool, _), connector, _) = connector(fn() { with_pool(config) })
   let monitor = process.monitor(connector)
-  let assert Ok(pool) = process.receive(pools, 2000)
   process.kill(pool)
   assert ended_by(monitor) == process.Killed
 }
@@ -433,22 +430,27 @@ pub fn read_of_a_closed_subscription_says_cancelled_test() {
   http_gun.stop(gun)
 }
 
-/// A client whose connecting process has ended, by itself or killed.
-fn orphan(transport: Transport, killed: Bool) -> client.Client {
-  let peers = process.new_subject()
+/// Connects in another process. Returns what it connected, that process, and
+/// how to let it return.
+fn connector(connect: fn() -> a) -> #(a, process.Pid, fn() -> Nil) {
+  let connections = process.new_subject()
   let connector =
     process.spawn_unlinked(fn() {
-      process.send(peers, transport.connect())
-      case killed {
-        True -> process.sleep_forever()
-        False -> Nil
-      }
+      let leave = process.new_subject()
+      process.send(connections, #(connect(), leave))
+      process.receive_forever(leave)
     })
+  let assert Ok(#(connection, leave)) = process.receive(connections, 2000)
+  #(connection, connector, fn() { process.send(leave, Nil) })
+}
+
+/// A client whose connecting process has ended, by itself or killed.
+fn orphan(transport: Transport, killed: Bool) -> client.Client {
+  let #(peer, connector, leave) = connector(transport.connect)
   let monitor = process.monitor(connector)
-  let assert Ok(peer) = process.receive(peers, 2000)
   case killed {
     True -> process.kill(connector)
-    False -> Nil
+    False -> leave()
   }
   assert ended_by(monitor)
     == case killed {
@@ -473,11 +475,67 @@ pub fn client_whose_connecting_process_returned_is_closed_only_over_http_test() 
     "http" -> stops_at_once(peer, "http", client.ClientClosed(client.NotSent))
     name -> {
       let assert Ok(_) = listen(peer) as name
-      Nil
+      client.close(peer)
     }
   }
-  // Over HTTP the pool outlives a connecting process that returns.
-  client.close(peer)
+}
+
+pub fn return_of_the_connecting_process_ends_the_pool_and_its_requests_test() {
+  let monitors = process.new_subject()
+  let error =
+    interrupted_call(fn(config) {
+      let #(#(peer, pool, _), _, leave) = connector(fn() { with_pool(config) })
+      process.send(monitors, process.monitor(pool))
+      #(peer, leave)
+    })
+  assert client.reason(error) == client.ClientClosed(client.MaybeSent)
+  let assert Ok(monitor) = process.receive(monitors, 0)
+  assert ended_by(monitor) == process.Normal
+}
+
+// Two processes close the client while its connecting process returns.
+pub fn every_close_returns_once_the_client_has_ended_test() {
+  use config <- with_http
+  use _ <- list.each(list.repeat(Nil, 20))
+  let #(#(peer, pool, lifetime), _, leave) =
+    connector(fn() { with_pool(config) })
+  let monitor = process.monitor(pool)
+  let assert Ok(_) = listen(peer)
+  let alive = process.new_subject()
+  let close = fn() {
+    process.trap_exits(True)
+    client.close(peer)
+    process.send(alive, process.is_alive(lifetime))
+  }
+  process.spawn_unlinked(close)
+  process.spawn_unlinked(close)
+  leave()
+  assert process.receive(alive, 2000) == Ok(False)
+  assert process.receive(alive, 2000) == Ok(False)
+  assert ended_by(monitor) == process.Normal
+}
+
+pub fn close_from_the_header_callback_ends_the_call_test() {
+  let peers = process.new_subject()
+  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let #(peer, pool, _) =
+    config
+    |> client.with_headers(fn() {
+      let mine = process.new_subject()
+      process.send(peers, mine)
+      client.close(process.receive_forever(mine))
+      []
+    })
+    |> with_pool
+  let monitor = process.monitor(pool)
+  let ended = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() { process.send(ended, client.discover(peer)) })
+  let assert Ok(mine) = process.receive(peers, 2000)
+  process.send(mine, peer)
+  let assert Ok(Error(error)) = process.receive(ended, 2000)
+  assert client.reason(error) == client.ClientClosed(client.NotSent)
+  assert ended_by(monitor) == process.Normal
 }
 
 pub fn ended_client_computes_no_headers_test() {
