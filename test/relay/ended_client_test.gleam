@@ -444,10 +444,20 @@ fn connector(connect: fn() -> a) -> #(a, process.Pid, fn() -> Nil) {
   #(connection, connector, fn() { process.send(leave, Nil) })
 }
 
-/// A client whose connecting process has ended, by itself or killed.
-fn orphan(transport: Transport, killed: Bool) -> client.Client {
-  let #(peer, connector, leave) = connector(transport.connect)
+/// A client whose connecting process has ended, by itself or killed. When that
+/// `closes` the client, what stands for it has ended too.
+fn orphan(transport: Transport, killed: Bool, closes: Bool) -> client.Client {
+  let #(#(peer, linked), connector, leave) =
+    connector(fn() {
+      let before = links_of(process.self())
+      let peer = transport.connect()
+      let linked =
+        links_of(process.self())
+        |> list.filter(fn(pid) { !list.contains(before, pid) })
+      #(peer, linked)
+    })
   let monitor = process.monitor(connector)
+  let parts = list.map(linked, process.monitor)
   case killed {
     True -> process.kill(connector)
     False -> leave()
@@ -457,20 +467,26 @@ fn orphan(transport: Transport, killed: Bool) -> client.Client {
       True -> process.Killed
       False -> process.Normal
     }
-  // What is linked to the connector hears of it a moment later.
-  process.sleep(200)
+  case closes {
+    True -> {
+      assert parts != [] as transport.name
+      list.each(parts, ended_by)
+    }
+    // Nothing happens that a test could wait for.
+    False -> process.sleep(200)
+  }
   peer
 }
 
 pub fn client_whose_connecting_process_was_killed_is_closed_test() {
   use transport <- on_each_transport
-  orphan(transport, True)
+  orphan(transport, True, True)
   |> stops_at_once(transport.name, client.ClientClosed(client.NotSent))
 }
 
 pub fn client_whose_connecting_process_returned_is_closed_only_over_http_test() {
   use transport <- on_each_transport
-  let peer = orphan(transport, False)
+  let peer = orphan(transport, False, transport.name == "http")
   case transport.name {
     "http" -> stops_at_once(peer, "http", client.ClientClosed(client.NotSent))
     name -> {
