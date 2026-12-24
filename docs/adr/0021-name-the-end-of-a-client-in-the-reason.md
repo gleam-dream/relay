@@ -16,10 +16,12 @@ The limit that comes first is chosen when the call begins, together with its
 reason. A tie between the view's deadline and a configured timeout is
 `DeadlinePassed`, because no later call through that view can succeed.
 
-`Refused` is not retryable either. The client's own destination policy refused
-the host, and the policy does not change by itself. HTTP Gun gives the same
-answer. When a name resolved to a refused address, a later attempt may succeed;
-Relay does not tell that case apart, and the program decides whether to try.
+`Refused` is not retryable either. The HTTP client's own destination policy
+refused the host, or the signer of its client certificate did not sign. A policy
+does not change by itself, and HTTP Gun gives the same answer. When a name
+resolved to a refused address, or the signer could not be reached, a later
+attempt may succeed. Relay does not tell those cases apart, and the program
+decides whether to try.
 
 `is_retryable` matches every reason by name, without a `_` arm. A new reason does
 not compile until its answer is chosen.

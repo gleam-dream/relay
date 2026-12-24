@@ -30,10 +30,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   never retryable, although the next call can succeed.
 
 - **`is_retryable` is `False` for `Refused`,** also for an idempotent call. The
-  client's own destination policy refused the host, and it does not change by
-  itself. It used to be `True`. When the policy refused an address that the
-  host's name resolved to, a later attempt may get another address: match
-  `Refused` to try again in that case.
+  HTTP client's own destination policy refused the host, or the signer of its
+  client certificate did not sign. It used to be `True`. A later attempt may
+  succeed when the host's name resolves to another address or the signer can be
+  reached again: match `Refused` to try again in that case.
 
 - **For readers of logs and stored records:** `client.name` returns the new
   identifiers `deadline_passed.*` and `client_closed.*`, each with `not_sent`,

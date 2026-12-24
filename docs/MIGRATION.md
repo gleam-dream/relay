@@ -169,7 +169,7 @@ case client.is_retryable(error, idempotent: True) {
 
 After a listen timeout `is_retryable(error, idempotent: True)` stays `True`, so this loop still reopens the stream.
 
-**What to do.** Look for matches on `client.reason`. They still compile, but the failures below no longer reach them and fall to the `_` arm:
+**What to do.** Look for matches on `client.reason`. They still compile, but the failures below have another reason now. They fall to the `_` arm, or reach an arm that you already have for the new reason, as in the last row:
 
 | Failure                                                                           | Before             | Now                | Kind                                 |
 | --------------------------------------------------------------------------------- | ------------------ | ------------------ | ------------------------------------ |
@@ -222,11 +222,12 @@ case client.is_retryable(error, idempotent: False) {
 
 **A refused host is no longer retryable.** The reason and its kind stay the same, and only the answer of `is_retryable` changes:
 
-| Failure                                                     | Reason    | `is_retryable` before | `is_retryable` now |
-| ----------------------------------------------------------- | --------- | --------------------- | ------------------ |
-| The HTTP client's own destination policy refused the server | `Refused` | `True`                | `False`            |
+| Failure                                                      | Reason    | `is_retryable` before | `is_retryable` now |
+| ------------------------------------------------------------ | --------- | --------------------- | ------------------ |
+| The HTTP client's own destination policy refused the server  | `Refused` | `True`                | `False`            |
+| The signer of the HTTP client's own certificate did not sign | `Refused` | `True`                | `False`            |
 
-The policy does not change by itself, so the same call is refused again. When the policy refused an address that the host's name resolved to, a later attempt may get another address and succeed. If your program wants to try that, match `client.Refused` and limit the attempts.
+The policy does not change by itself, so the same call is refused again. When the policy refused an address that the host's name resolved to, a later attempt may get another address and succeed. A signer that could not be reached may sign later. Relay cannot tell these cases apart. If your program wants to try again, match `client.Refused` and limit the attempts.
 
 **Two limits with your own HTTP Gun client.** With `client.with_http_client`, `is_retryable` can stay `True` although the HTTP Gun client has ended:
 

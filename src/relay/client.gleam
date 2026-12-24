@@ -485,10 +485,12 @@ pub type Reason {
   InvalidConfig(field: ConfigField)
   /// The connection or the child process could not be established.
   ConnectFailed
-  /// The HTTP client's destination policy refused the host. `is_retryable` is
-  /// `False`, because the policy does not change by itself. When the policy
-  /// refused an address that the host's name resolved to, a later attempt may
-  /// get another address and succeed; your program decides whether to try.
+  /// The HTTP client's own side refused the request: its destination policy
+  /// refused the host, or the signer of its client certificate did not sign.
+  /// `is_retryable` is `False`, because a policy does not change by itself. A
+  /// later attempt may succeed when the policy refused an address that the
+  /// host's name resolved to, or when the signer could not be reached; your
+  /// program decides whether to try.
   Refused
   /// A time limit of the configuration ended the call or the stream: the
   /// request, connect or listen timeout. A new call gets a new limit.
@@ -642,7 +644,7 @@ pub fn evidence(error: Error) -> Evidence {
 /// and 503; for a lost connection or a timeout when nothing was sent or the
 /// operation is idempotent. Never after `Cancelled`, `DeadlinePassed` or
 /// `ClientClosed`, because the client value itself has ended, nor after
-/// `Refused`, because the client's own policy refuses the host, so a loop that
+/// `Refused`, because the client's own side refuses the request, so a loop that
 /// asks this stops there. It does not wait or count: the pause and the number
 /// of attempts are yours.
 ///
@@ -717,7 +719,8 @@ pub fn describe_error(error: Error) -> String {
     InvalidConfig(field) ->
       "invalid Relay client setting: " <> config_field_name(field)
     ConnectFailed -> "the MCP server could not be reached"
-    Refused -> "the destination policy refused the MCP server's address"
+    Refused ->
+      "the HTTP client's own destination policy or certificate signer refused the request"
     TimedOut(_) -> "the MCP request timed out"
     DeadlinePassed(_) -> "the deadline of the MCP client view has passed"
     Cancelled(_) -> "the MCP request was cancelled"
