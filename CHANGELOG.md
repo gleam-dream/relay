@@ -103,6 +103,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A call or listen whose view was already cancelled, or whose deadline had
   passed, starts nothing on any transport and reports `NotSent`. In process it
   used to start the handler.
+- A `listen` over HTTP whose response ends before its first event fails with
+  `ConnectionClosed(MaybeSent)`, as on stdio and in process. It used to say
+  `Completed`, although the server had confirmed nothing. `is_retryable` with
+  `idempotent: True` is now `True` for it.
 - An in-process call beyond 100 open calls and streams fails with
   `TooManyPendingCalls(100)`. It used to say `ConnectionClosed(NotSent)`.
 - Reading a stdio or in-process listen stream ends it when its view is cancelled

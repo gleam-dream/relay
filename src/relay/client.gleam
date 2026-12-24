@@ -1426,18 +1426,23 @@ fn is_notification(frame: BitArray) -> Bool {
 // and other fields ignored. One `next` call waits until a single deadline: a
 // chunk that completes no data event (a keepalive comment, or part of an
 // event) does not end the wait, so `Ok(None)` means only that no event
-// arrived within the requested wait.
+// arrived within the requested wait. The buffer also keeps what an end of the
+// response would prove: only an event shows that the server took the request up.
 fn sse_stream(stream: body.Body, limit: Int, call: Correlation) -> Stream {
   let buffer = process.new_subject()
-  process.send(buffer, <<>>)
+  process.send(buffer, #(<<>>, MaybeSent))
   Stream(
     establish: fn() { Ok(Nil) },
     next: fn(wait_ms) {
-      let assert Ok(pending) = process.receive(buffer, 0)
+      let assert Ok(#(pending, at_end)) = process.receive(buffer, 0)
       let deadline = monotonic_ms() + wait_ms
       let #(event, rest, outcome) =
-        next_event(stream, pending, deadline, limit, call)
-      process.send(buffer, rest)
+        next_event(stream, pending, at_end, deadline, limit, call)
+      let at_end = case event {
+        Some(_) -> Completed
+        None -> at_end
+      }
+      process.send(buffer, #(rest, at_end))
       case outcome {
         Error(error) -> Error(error)
         Ok(Nil) -> Ok(event)
@@ -1450,6 +1455,7 @@ fn sse_stream(stream: body.Body, limit: Int, call: Correlation) -> Stream {
 fn next_event(
   stream: body.Body,
   pending: BitArray,
+  at_end: Evidence,
   deadline: Int,
   limit: Int,
   call: Correlation,
@@ -1458,7 +1464,7 @@ fn next_event(
     Some(#(event, rest)) ->
       case event_data(event) {
         Some(data) -> #(Some(data), rest, Ok(Nil))
-        None -> next_event(stream, rest, deadline, limit, call)
+        None -> next_event(stream, rest, at_end, deadline, limit, call)
       }
     None ->
       case bit_array.byte_size(pending) > limit {
@@ -1475,6 +1481,7 @@ fn next_event(
               next_event(
                 stream,
                 <<pending:bits, chunk:bits>>,
+                at_end,
                 deadline,
                 limit,
                 call,
@@ -1482,7 +1489,7 @@ fn next_event(
             Ok(Some(body.End(_))) -> #(
               None,
               pending,
-              Error(Failed(ConnectionClosed(Completed), call)),
+              Error(Failed(ConnectionClosed(at_end), call)),
             )
             Error(failure) -> #(
               None,
