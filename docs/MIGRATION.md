@@ -1,5 +1,7 @@
 # Migrating from Relay 0.2 to 0.3
 
+This guide also covers [the changes after 0.5.1](#changes-after-051).
+
 Relay 0.3.0 is a breaking release. Change the dependencies in `gleam.toml` first:
 
 ```toml
@@ -99,7 +101,7 @@ The allow-list holds against the environment as it is when the child launches. I
 
 ## HTTP listen streams have a lifetime
 
-**What changed.** Every HTTP request now runs under a finite deadline. Ordinary calls (everything except `listen`) keep the request timeout, 30 s by default, set with `client.with_timeout`; the listen timeout applies only to `listen`. An established `subscriptions/listen` stream over HTTP stays open for the client's listen timeout, 1 hour by default, or until an earlier `with_deadline` on the view. Then `next_notification` returns an error with `TimedOut`.
+**What changed.** Every HTTP request now runs under a finite deadline. Ordinary calls (everything except `listen`) keep the request timeout, 30 s by default, set with `client.with_timeout`; the listen timeout applies only to `listen`. An established `subscriptions/listen` stream over HTTP stays open for the client's listen timeout, 1 hour by default, or until an earlier `with_deadline` on the view. Then `next_notification` returns an error with `TimedOut`. After 0.5.1 the view's deadline gives [`DeadlinePassed`](#a-client-that-has-ended-has-its-own-reasons) instead.
 
 **What to do.** Reopen the subscription with `client.listen` when it ends with `TimedOut`. Change the lifetime with `client.with_listen_timeout(config, duration.hours(4))`; a zero or negative timeout is refused with `InvalidConfig(ListenTimeout)`. Stdio and in-process subscriptions have no such bound.
 
@@ -142,3 +144,94 @@ These need no code change in a Relay application, but a peer may notice them:
 - Over HTTP, a body deeper than the depth limit is refused with the depth error even when it is not valid JSON. Both answers are HTTP 400.
 - Every event stream from a Relay endpoint carries `connection: close` and ends with its final chunk. A subscription the endpoint ends reports `ConnectionClosed(Completed)` to a Relay client.
 - The stdio client never writes a queued request whose caller already gave up, and answers it with not-sent evidence. It ignores a response that arrives after its request was cancelled, for the last 256 requests given up in flight; any other unrelated response still fails the call.
+
+# Changes after 0.5.1
+
+## A client that has ended has its own reasons
+
+**What changed.** `client.Reason` has two new reasons. Both say that no later call through the same client value can succeed:
+
+- `DeadlinePassed(evidence)`: the view's own deadline, set with `client.with_deadline`, has passed. When that deadline and the client's timeout fall on the same moment, this is the reason.
+- `ClientClosed(evidence)`: the client was closed, or its stdio child, its in-process runtime or its own connection pool is gone, or the process that connected it crashed or was killed. Over HTTP the client also closes when that process returns; a stdio or in-process client then goes on.
+
+`TimedOut` now means only a time limit of the configuration: the request, connect or listen timeout. `ConnectionClosed` means that the server or the network ended one request or stream.
+
+**Why.** `client.is_retryable` said `True` for these failures. A program that trusted it repeated a call that could never succeed, tens of thousands of times a second.
+
+**What needs no change.** A loop on `is_retryable` now stops, without a change:
+
+```gleam
+case client.is_retryable(error, idempotent: True) {
+  True -> listen_again()
+  False -> Error(error)
+}
+```
+
+After a listen timeout `is_retryable(error, idempotent: True)` stays `True`, so this loop still reopens the stream.
+
+**What to do.** Look for matches on `client.reason`. They still compile, but the failures below have another reason now. They fall to the `_` arm, or reach an arm that you already have for the new reason, as in the last row:
+
+| Failure                                                                           | Before             | Now                | Kind                                 |
+| --------------------------------------------------------------------------------- | ------------------ | ------------------ | ------------------------------------ |
+| The view's deadline passed                                                        | `TimedOut`         | `DeadlinePassed`   | `Timeout`, as before                 |
+| A call or listen through a closed client                                          | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A call or listen after the stdio child exited, or while it exits                  | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A call or listen after Relay closed a stdio child for invalid output              | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A stdio or in-process stream whose client closed or child exited                  | `ConnectionClosed` | `ClientClosed`     | `Unreachable`, as before             |
+| A call, an opening `listen` or an HTTP stream that `client.close` ended           | `Cancelled`        | `ClientClosed`     | `Cancellation` becomes `Unreachable` |
+| A call or stream that was open when your own HTTP Gun client stopped or restarted | `Cancelled`        | `ConnectionClosed` | `Cancellation` becomes `Unreachable` |
+
+The call during which a stdio child wrote invalid output still fails with `MalformedResponse`.
+
+Your own `client.close` gives `ClientClosed` to everything it ends. A program that connects again after `ClientClosed`, or after the kind `Unreachable`, would therefore also do so while it shuts down. Connect again only when your program did not close the client:
+
+```gleam
+// Before
+case client.reason(error) {
+  client.TimedOut(_) -> report_late()
+  client.ConnectionClosed(_) -> connect_again()
+  _ -> Error(error)
+}
+
+// After
+case client.reason(error) {
+  client.TimedOut(_) | client.DeadlinePassed(_) -> report_late()
+  client.ConnectionClosed(_) -> connect_again()
+  client.ClientClosed(_) if !shutting_down -> connect_again()
+  _ -> Error(error)
+}
+```
+
+Replace a retry rule built from `client.kind` and `client.evidence` with `client.is_retryable`. The kind of a passed deadline is still `Timeout` and the kind of a closed client is `Unreachable`, so such a rule still repeats a call that cannot succeed:
+
+```gleam
+// Before
+case client.kind(error), client.evidence(error) {
+  client.Timeout, client.NotSent -> try_again()
+  _, _ -> Error(error)
+}
+
+// After
+case client.is_retryable(error, idempotent: False) {
+  True -> try_again()
+  False -> Error(error)
+}
+```
+
+`client.name` returns `deadline_passed.*` and `client_closed.*` for the new reasons. Change log filters and alerts that look for `timed_out.*`, `connection_closed.*` or `cancelled.*`.
+
+**A refused host is no longer retryable.** The reason and its kind stay the same, and only the answer of `is_retryable` changes:
+
+| Failure                                                      | Reason    | `is_retryable` before | `is_retryable` now |
+| ------------------------------------------------------------ | --------- | --------------------- | ------------------ |
+| The HTTP client's own destination policy refused the server  | `Refused` | `True`                | `False`            |
+| The signer of the HTTP client's own certificate did not sign | `Refused` | `True`                | `False`            |
+
+The policy does not change by itself, so the same call is refused again. When the policy refused an address that the host's name resolved to, a later attempt may get another address and succeed. A signer that could not be reached may sign later. Relay cannot tell these cases apart. If your program wants to try again, match `client.Refused` and limit the attempts.
+
+**Two limits with your own HTTP Gun client.** With `client.with_http_client`, `is_retryable` can stay `True` although the HTTP Gun client has ended:
+
+- A deadline that you set on the HTTP Gun client itself is reported as `TimedOut`, because Relay cannot read it. Set the deadline with `client.with_deadline` instead.
+- A stopped HTTP Gun client is reported as `ConnectionClosed`, because HTTP Gun says the same while its supervisor restarts it. Bound the attempts of your loop, or stop the loop before you stop the client.
+
+`client.close` does not stop your HTTP Gun client, as before, so later calls through it are still sent and do not fail with `ClientClosed`.

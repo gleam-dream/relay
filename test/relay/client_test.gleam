@@ -343,6 +343,39 @@ pub fn error_classification_test() {
       idempotent: True,
     )
 
+  // The client has ended, so no evidence and no promise makes a retry succeed.
+  list.each([client.NotSent, client.MaybeSent, client.Completed], fn(sent) {
+    let passed = testing.error(client.DeadlinePassed(sent))
+    let closed = testing.error(client.ClientClosed(sent))
+    assert client.kind(passed) == client.Timeout
+    assert client.kind(closed) == client.Unreachable
+    assert client.evidence(passed) == sent
+    assert client.evidence(closed) == sent
+    list.each(
+      [passed, closed, testing.error(client.Cancelled(sent))],
+      fn(error) {
+        assert !client.is_retryable(error, idempotent: True)
+        assert !client.is_retryable(error, idempotent: False)
+      },
+    )
+  })
+  assert client.is_retryable(
+    testing.error(client.TimedOut(client.NotSent)),
+    idempotent: False,
+  )
+  assert client.is_retryable(
+    testing.error(client.ConnectionClosed(client.NotSent)),
+    idempotent: False,
+  )
+  assert !client.is_retryable(
+    testing.error(client.ConnectionClosed(client.Completed)),
+    idempotent: True,
+  )
+
+  assert client.name(testing.error(client.DeadlinePassed(client.NotSent)))
+    == "deadline_passed.not_sent"
+  assert client.name(testing.error(client.ClientClosed(client.Completed)))
+    == "client_closed.completed"
   let assert "timed_out.maybe_sent" =
     client.name(testing.error(client.TimedOut(client.MaybeSent)))
   let assert "connection_closed.not_sent" =
@@ -479,7 +512,7 @@ pub fn http_deadline_ends_the_call_and_cancels_the_handler_test() {
   let #(handler, url) = start_http(local_server(observed))
   let peer = connect_url(url)
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(_)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     peer
     |> client.with_deadline(deadline.after(duration.milliseconds(300)))
     |> client.call(slow_definition(), "late")
@@ -540,7 +573,7 @@ pub fn http_close_cancels_in_flight_calls_without_draining_test() {
   http.stop(handler)
   let assert True = closed_in < 1000
   let assert Ok(Error(error)) = outcome
-  let assert client.Cancelled(client.MaybeSent) = client.reason(error)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(error)
   let assert Ok("cancelled") = cancelled
 }
 
@@ -558,16 +591,16 @@ pub fn in_process_close_cancels_in_flight_calls_at_once_test() {
   let closed_in = monotonic_ms() - closing
   let assert True = closed_in < 500
   let assert Ok(Error(error)) = process.receive(done, 1000)
-  let assert client.Cancelled(client.MaybeSent) = client.reason(error)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(error)
   let assert Ok("cancelled") = process.receive(observed, 2000)
 }
 
-pub fn in_process_call_after_close_is_a_closed_connection_test() {
+pub fn in_process_call_after_close_is_a_closed_client_test() {
   let peer = testing.connect(local_server(process.new_subject()), Nil)
   client.close(peer)
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.call(peer, echo_definition(), "Ada") |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
 }
 
@@ -598,7 +631,7 @@ pub fn in_process_call_may_outlast_the_default_runtime_limit_test_() {
 pub fn in_process_deadline_and_cancellation_cancel_the_handler_test() {
   let observed = process.new_subject()
   let peer = testing.connect(local_server(observed), Nil)
-  let assert Error(client.TimedOut(_)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     peer
     |> client.with_deadline(deadline.after(duration.milliseconds(200)))
     |> client.call(slow_definition(), "late")
@@ -631,7 +664,7 @@ pub fn in_process_work_that_already_ended_starts_no_handler_test() {
   let peer = testing.connect(server.new([recording]), Nil)
   let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.call(expired, echo_definition(), "expired") |> reason_support.of
   use token <- cancellation.with_token
   cancellation.cancel(token)
@@ -653,9 +686,9 @@ pub fn http_work_that_already_ended_is_not_sent_test() {
   let wanted = [subscriptions.ToolsListChanged]
   let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.call(expired, echo_definition(), "expired") |> reason_support.of
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.listen(expired, wanted) |> reason_support.of
   use token <- cancellation.with_token
   cancellation.cancel(token)
@@ -707,7 +740,7 @@ pub fn in_process_slow_access_policy_holds_nobody_else_test() {
     client.next_notification(stream, duration.milliseconds(100))
   let short =
     client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.call(short, echo_definition(), "late") |> reason_support.of
   assert monotonic_ms() - started < 1000
   let assert Ok(True) = process.receive(slow_call, 5000)
@@ -793,7 +826,7 @@ pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
   |> list.each(fn(_) {
     let assert Ok(_) = client.call(peer, echo_definition(), "Ada")
   })
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(100)))
     |> client.call(slow_definition(), "late")
     |> reason_support.of
@@ -820,7 +853,7 @@ pub fn in_process_listen_ends_at_its_view_deadline_test() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500
@@ -2259,11 +2292,11 @@ pub fn stdio_client_handles_child_exit_and_repeated_close_test() {
   client.close(peer)
 }
 
-pub fn stdio_child_exit_mid_call_is_connection_closed_test() {
+pub fn stdio_child_exit_mid_call_ends_the_client_test() {
   let assert Ok(peer) =
     client.stdio("/bin/sh", ["-c", "IFS= read -r request; exit 0"])
     |> client.connect
-  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+  let assert Error(client.ClientClosed(client.MaybeSent)) =
     client.discover(peer) |> reason_support.of
   client.close(peer)
 }
@@ -2333,7 +2366,7 @@ pub fn stdio_client_concurrent_close_is_safe_test() {
   let assert Ok(Nil) = process.receive(finished, within: 3000)
 }
 
-pub fn stdio_tool_call_close_is_typed_cancellation_test() {
+pub fn stdio_tool_call_close_is_a_closed_client_test() {
   let peer = input_peer([])
   let definition = tool.define("slow", codec.success(Nil), codec.string())
   let done = process.new_subject()
@@ -2344,7 +2377,7 @@ pub fn stdio_tool_call_close_is_typed_cancellation_test() {
   process.sleep(100)
   client.close(peer)
   let assert Ok(Error(error)) = process.receive(done, within: 3000)
-  let assert client.Cancelled(client.MaybeSent) = client.reason(error)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(error)
 }
 
 // --- relay/testing -----------------------------------------------------------
@@ -2544,7 +2577,7 @@ pub fn transport_failures_expose_the_call_correlation_test() {
   let #(outcome, sent) =
     with_call_events("stdio-exit", fn() { client.discover(exiting) })
   let assert Error(closed) = outcome
-  let assert client.ConnectionClosed(client.MaybeSent) = client.reason(closed)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(closed)
   let assert [call] = sent
   let assert True = client.error_correlation(closed) == call
   client.close(exiting)
@@ -2581,7 +2614,7 @@ pub fn transport_failures_expose_the_call_correlation_test() {
   process.sleep(200)
   client.close(peer)
   let assert Ok(Error(cancelled)) = process.receive(done, 1000)
-  let assert client.Cancelled(client.MaybeSent) = client.reason(cancelled)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(cancelled)
   let assert True = client.error_correlation(cancelled) == tag
 }
 
@@ -2597,7 +2630,7 @@ pub fn timeout_and_cancellation_expose_the_call_correlation_test() {
     |> client.with_correlation(tag)
     |> client.with_deadline(deadline.after(duration.milliseconds(200)))
     |> client.call(slow_definition(), "late")
-  let assert client.TimedOut(_) = client.reason(late)
+  let assert client.DeadlinePassed(_) = client.reason(late)
   let assert True = client.error_correlation(late) == tag
   let assert Ok("cancelled") = process.receive(observed, 2000)
 
@@ -2633,7 +2666,7 @@ pub fn timeout_and_cancellation_expose_the_call_correlation_test() {
     |> client.with_correlation(tag)
     |> client.with_deadline(deadline.after(duration.milliseconds(200)))
     |> client.call(slow_definition(), "late")
-  let assert client.TimedOut(_) = client.reason(local_late)
+  let assert client.DeadlinePassed(_) = client.reason(local_late)
   let assert True = client.error_correlation(local_late) == tag
   let outcome = {
     use token <- cancellation.with_token
