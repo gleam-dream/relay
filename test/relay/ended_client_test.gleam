@@ -303,23 +303,27 @@ pub fn restart_of_the_applications_http_client_ends_only_its_requests_test() {
   assert client.reason(error) == lost
   assert client.is_retryable(error, idempotent: True)
 
-  await_restart(name)
+  await_restart(name, 200)
   use config <- with_http
   let peer = borrowed(config)
   let assert Ok(stream) = listen(peer)
   restart()
   assert client.reason(end_of(stream)) == lost
-  await_restart(name)
+  await_restart(name, 200)
   let assert Ok(_) = client.discover(peer)
+  let monitor = process.monitor(supervisor.pid)
   process.send_exit(supervisor.pid)
+  assert ended_by(monitor) == process.Normal
 }
 
-fn await_restart(name: process.Name(a)) -> Nil {
+/// Looks every 10 ms, at most `left` times.
+fn await_restart(name: process.Name(a), left: Int) -> Nil {
+  assert left > 0 as "the supervisor did not start the client again"
   case process.named(name) {
     Ok(_) -> Nil
     Error(Nil) -> {
       process.sleep(10)
-      await_restart(name)
+      await_restart(name, left - 1)
     }
   }
 }
@@ -419,12 +423,14 @@ fn ended_by(monitor: process.Monitor) -> process.ExitReason {
 pub fn read_of_a_closed_subscription_says_cancelled_test() {
   use config <- with_http
   let assert Ok(gun) = http_gun.start(loopback())
-  use config <- list.each([config, client.with_http_client(config, gun)])
-  let peer = connected(config)
-  let assert Ok(stream) = listen(peer)
-  client.close_subscription(stream)
-  assert client.reason(end_of(stream)) == client.Cancelled(client.MaybeSent)
-  client.close(peer)
+  list.each([config, client.with_http_client(config, gun)], fn(config) {
+    let peer = connected(config)
+    let assert Ok(stream) = listen(peer)
+    client.close_subscription(stream)
+    assert client.reason(end_of(stream)) == client.Cancelled(client.MaybeSent)
+    client.close(peer)
+  })
+  http_gun.stop(gun)
 }
 
 /// A client whose connecting process has ended, by itself or killed.
@@ -467,9 +473,11 @@ pub fn client_whose_connecting_process_returned_is_closed_only_over_http_test() 
     "http" -> stops_at_once(peer, "http", client.ClientClosed(client.NotSent))
     name -> {
       let assert Ok(_) = listen(peer) as name
-      client.close(peer)
+      Nil
     }
   }
+  // Over HTTP the pool outlives a connecting process that returns.
+  client.close(peer)
 }
 
 pub fn ended_client_computes_no_headers_test() {
