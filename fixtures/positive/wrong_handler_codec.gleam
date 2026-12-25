@@ -4,8 +4,9 @@ import json/blueprint/codec
 import relay/tool
 
 fn count_input() -> codec.Codec(Int) {
+  use <- codec.record
   use count <- codec.field("count", codec.int(), get: fn(count: Int) { count })
-  codec.success(count)
+  codec.build(count)
 }
 
 pub fn valid() -> tool.Tool(Nil) {

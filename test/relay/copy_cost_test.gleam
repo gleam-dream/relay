@@ -72,25 +72,28 @@ fn currency_codec() -> Codec(Currency) {
 }
 
 fn money_codec() -> Codec(Money) {
+  use <- codec.record
   use amount <- codec.field("amount", codec.int(), get: fn(m: Money) {
     m.amount
   })
   use currency <- codec.field("currency", currency_codec(), get: fn(m: Money) {
     m.currency
   })
-  codec.success(Money(amount, currency))
+  codec.build(fn(row) { Money(amount(row), currency(row)) })
 }
 
 fn line_codec() -> Codec(Line) {
+  use <- codec.record
   use sku <- codec.field("sku", codec.string(), get: fn(l: Line) { l.sku })
   use quantity <- codec.field("quantity", codec.int(), get: fn(l: Line) {
     l.quantity
   })
   use price <- codec.field("price", money_codec(), get: fn(l: Line) { l.price })
-  codec.success(Line(sku, quantity, price))
+  codec.build(fn(row) { Line(sku(row), quantity(row), price(row)) })
 }
 
 fn address_codec() -> Codec(Address) {
+  use <- codec.record
   use street <- codec.field("street", codec.string(), get: fn(a: Address) {
     a.street
   })
@@ -98,10 +101,11 @@ fn address_codec() -> Codec(Address) {
   use country <- codec.field("country", codec.string(), get: fn(a: Address) {
     a.country
   })
-  codec.success(Address(street, city, country))
+  codec.build(fn(row) { Address(street(row), city(row), country(row)) })
 }
 
 fn order_codec() -> Codec(Order) {
+  use <- codec.record
   use id <- codec.field("id", codec.string(), get: fn(o: Order) { o.id })
   use customer <- codec.field("customer", codec.string(), get: fn(o: Order) {
     o.customer
@@ -115,10 +119,13 @@ fn order_codec() -> Codec(Order) {
   use note <- codec.optional_field("note", codec.string(), get: fn(o: Order) {
     o.note
   })
-  codec.success(Order(id, customer, address, lines, note))
+  codec.build(fn(row) {
+    Order(id(row), customer(row), address(row), lines(row), note(row))
+  })
 }
 
 fn receipt_codec() -> Codec(Receipt) {
+  use <- codec.record
   use id <- codec.field("id", codec.string(), get: fn(r: Receipt) { r.id })
   use total <- codec.field("total", money_codec(), get: fn(r: Receipt) {
     r.total
@@ -128,7 +135,7 @@ fn receipt_codec() -> Codec(Receipt) {
     codec.list(line_codec()),
     get: fn(r: Receipt) { r.lines },
   )
-  codec.success(Receipt(id, total, lines))
+  codec.build(fn(row) { Receipt(id(row), total(row), lines(row)) })
 }
 
 fn order_tool(name: String) -> tool.Tool(Nil) {
@@ -186,8 +193,9 @@ type Probe {
 }
 
 fn probe_codec() -> Codec(Probe) {
+  use <- codec.record
   use heap <- codec.field("heap", codec.int(), get: fn(p: Probe) { p.heap })
-  codec.success(Probe(heap))
+  codec.build(fn(row) { Probe(heap(row)) })
 }
 
 // A tool with the nested order codec that reports the bytes its invocation

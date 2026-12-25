@@ -27,8 +27,9 @@ const most = 4
 /// never answers a call of this name.
 fn slow() -> tool.Definition(Int, String) {
   let input = {
+    use <- codec.record
     use value <- codec.field("ms", codec.int(), get: fn(value) { value })
-    codec.success(value)
+    codec.build(value)
   }
   tool.define("keep", input, codec.string())
 }

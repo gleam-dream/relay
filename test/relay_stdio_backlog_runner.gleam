@@ -25,8 +25,9 @@ pub fn main() -> Nil {
     tool.define(
       "big",
       {
+        use <- codec.record
         use bytes <- codec.field("bytes", codec.int(), get: fn(bytes) { bytes })
-        codec.success(bytes)
+        codec.build(bytes)
       },
       codec.string(),
     )

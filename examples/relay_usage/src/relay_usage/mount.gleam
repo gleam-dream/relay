@@ -50,7 +50,7 @@ pub fn mount(service: server.Server(Tenant)) -> http.Handler(Tenant) {
 
 pub fn run() -> Nil {
   let whoami =
-    tool.define("whoami", codec.success(Nil), codec.string())
+    tool.define("whoami", no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       let Tenant(id) = tool.context(call)
       Ok(tool.complete(id))
@@ -73,4 +73,9 @@ pub fn run() -> Nil {
 pub fn main() -> Nil {
   run()
   io.println("mount: ok")
+}
+
+/// The input of a tool without arguments.
+fn no_input() -> codec.Codec(Nil) {
+  codec.record(fn() { codec.build(fn(_) { Nil }) })
 }

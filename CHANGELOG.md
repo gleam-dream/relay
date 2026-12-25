@@ -7,6 +7,14 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Changed
 
+- **JSON Blueprint moves to its next major version.** An application that writes
+  its own codecs converts them: a record opens with `use <- codec.record` and
+  ends in `codec.build`, where it ended in `codec.success`. The input of a tool
+  without arguments was `codec.success(Nil)` and is now
+  `codec.record(fn() { codec.build(fn(_) { Nil }) })`. See JSON Blueprint's
+  [migration guide](https://github.com/gleam-dream/json_blueprint/blob/main/docs/MIGRATION.md#from-4x-to-the-next-major-version).
+  Relay's own functions and types, and what it sends, are the same.
+
 - **`client.Reason` has two new reasons, which say that the client itself has
   ended.** `is_retryable` is `False` for both, so a loop that asks it stops.
   Such a loop used to run without a pause, tens of thousands of times a second.

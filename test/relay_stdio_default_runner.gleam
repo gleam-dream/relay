@@ -12,8 +12,9 @@ import relay/tool
 fn halt(status: Int) -> Nil
 
 fn text_input() -> Codec(String) {
+  use <- codec.record
   use value <- codec.field("text", codec.string(), get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 pub fn main() -> Nil {

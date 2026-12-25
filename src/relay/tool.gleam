@@ -22,8 +22,9 @@
 ////
 //// pub fn greet() -> tool.Tool(Nil) {
 ////   let input = {
+////     use <- codec.record
 ////     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-////     codec.success(name)
+////     codec.build(name)
 ////   }
 ////   tool.define("greet", input, codec.string())
 ////   |> tool.with_description("Greets the user by name")
