@@ -2,6 +2,7 @@
 //// a server whose tools carry nested combinator codecs.
 
 import gleam/bit_array
+import gleam/bytes_tree
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http as gleam_http
@@ -684,6 +685,10 @@ pub fn large_request_body_costs_linear_work_test() {
     // The body is no JSON, so nothing but reading it costs much.
     let answer = handle(incoming)
     assert answer.status == 400
+    // Only the parser answers this, so the whole body was read.
+    let assert mist.Bytes(text) = answer.body
+    let assert Ok(text) = bit_array.to_string(bytes_tree.to_bit_array(text))
+    assert text == "Invalid MCP JSON-RPC envelope"
   })
   http.stop(handler)
 }
