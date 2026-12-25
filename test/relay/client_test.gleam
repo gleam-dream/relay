@@ -711,16 +711,24 @@ pub fn in_process_overload_is_too_many_pending_calls_test() {
   client.close(peer)
 }
 
-// The access policy runs in the server. While it is busy the client still ends
-// a read, a call and a listen on time.
+// The access policy runs in the server. While it holds the server, the client
+// still ends a read and a call on time. The order of events shows it, not a
+// clock: the policy holds until the gate opens, which happens only after both
+// ended. A client that waits for the server gets on only once the policy gave
+// up, soon enough for the 5 s that gleeunit allows.
 pub fn in_process_slow_access_policy_holds_nobody_else_test() {
+  let gate = process.spawn(process.sleep_forever)
   let entered = process.new_subject()
+  let gave_up = process.new_subject()
   let slow =
     server.new([echo_definition() |> tool.handle(Ok)])
     |> server.with_tool_access(
       visible: fn(_, _) {
         process.send(entered, Nil)
-        process.sleep(1500)
+        case exits_within(gate, 4000) {
+          True -> Nil
+          False -> process.send(gave_up, Nil)
+        }
         True
       },
       callable: fn(_, _) { True },
@@ -734,17 +742,27 @@ pub fn in_process_slow_access_policy_holds_nobody_else_test() {
       |> result.is_ok
       |> process.send(slow_call, _)
     })
-  let assert Ok(Nil) = process.receive(entered, 1000)
-  let started = monotonic_ms()
+  let assert Ok(Nil) = process.receive(entered, 4000)
   let assert Ok(None) =
     client.next_notification(stream, duration.milliseconds(100))
-  let short =
-    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
+  let short = client.with_deadline(peer, deadline.after(duration.seconds(1)))
   let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.call(short, echo_definition(), "late") |> reason_support.of
-  assert monotonic_ms() - started < 1000
+  assert process.receive(gave_up, 0) == Error(Nil)
+  process.unlink(gate)
+  process.kill(gate)
   let assert Ok(True) = process.receive(slow_call, 5000)
   client.close(peer)
+}
+
+fn exits_within(pid: process.Pid, milliseconds: Int) -> Bool {
+  let monitor = process.monitor(pid)
+  let exited =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(_) { Nil })
+    |> process.selector_receive(milliseconds)
+  process.demonitor_process(monitor)
+  result.is_ok(exited)
 }
 
 // A view may allow more time than the client's timeout; the shorter one wins
