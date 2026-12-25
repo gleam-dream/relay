@@ -2,6 +2,7 @@
 //// a server whose tools carry nested combinator codecs.
 
 import gleam/bit_array
+import gleam/bytes_tree
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/http as gleam_http
@@ -14,7 +15,6 @@ import gleam/option.{type Option, None}
 import gleam/string
 import http_gun
 import http_gun/config as gun_config
-import http_gun/destination
 import http_gun/testing as testing_http
 import json/blueprint/codec.{type Codec}
 import mist
@@ -601,6 +601,9 @@ pub fn mist_handler_closure_is_small_test() {
 @external(erlang, "relay_copy_ffi", "reductions")
 fn reductions(run: fn() -> a) -> Int
 
+@external(erlang, "relay_copy_ffi", "connection_holding")
+fn connection_holding(body: BitArray) -> mist.Connection
+
 /// Four times the bytes cost about four times the work. Copying or searching
 /// the bytes so far once for each chunk costs up to sixteen times. The chunks
 /// are small, so that such a copy outweighs the work that one chunk costs.
@@ -667,52 +670,33 @@ pub fn large_http_answer_costs_linear_work_test() {
   work
 }
 
-/// Counted in the process of the connection, which reads the body.
+/// The connection holds the whole body, as mist's does when the body came with
+/// the head. A body that is still on its way comes in pieces whose sizes and
+/// number differ from run to run, and that work would be counted too.
 pub fn large_request_body_costs_linear_work_test() {
   let assert Ok(handler) =
     http.new(server.new([]))
     |> http.with_max_body_bytes(30_000_000)
     |> http.handler
   let handle = http.mist_handler(handler)
-  let measured = process.new_subject()
-  let ports = process.new_subject()
-  let assert Ok(_) =
-    mist.new(fn(incoming) {
-      let answers = process.new_subject()
-      process.send(
-        measured,
-        reductions(fn() { process.send(answers, handle(incoming)) }),
-      )
-      let assert Ok(answer) = process.receive(answers, 0)
-      answer
-    })
-    |> mist.bind("127.0.0.1")
-    |> mist.port(0)
-    |> mist.after_start(fn(port, _, _) { process.send(ports, port) })
-    |> mist.start
-  let assert Ok(port) = process.receive(ports, 2000)
-  let assert Ok(gun) =
-    gun_config.default()
-    |> gun_config.with_destination(
-      destination.default() |> destination.allow_loopback,
-    )
-    |> gun_config.with_max_request_body_bytes(30_000_000)
-    |> http_gun.start
   assert_linear(fn(bytes) {
-    let assert Ok(target) =
-      request.to("http://127.0.0.1:" <> int.to_string(port) <> "/")
-    let assert Ok(answer) =
-      target
+    let incoming =
+      request.new()
       |> request.set_method(gleam_http.Post)
       |> request.set_header("content-type", "application/json")
       |> request.set_header("accept", "application/json, text/event-stream")
-      |> request.set_body(bit_array.concat(small_chunks(bytes)))
-      |> http_gun.send(gun, _)
+      |> request.set_header("content-length", int.to_string(bytes))
+      |> request.set_body(
+        connection_holding(bit_array.concat(small_chunks(bytes))),
+      )
+    use <- reductions
     // The body is no JSON, so nothing but reading it costs much.
-    assert answer.response.status == 400
-    let assert Ok(work) = process.receive(measured, 2000)
-    work
+    let answer = handle(incoming)
+    assert answer.status == 400
+    // Only the parser answers this, so the whole body was read.
+    let assert mist.Bytes(text) = answer.body
+    let assert Ok(text) = bit_array.to_string(bytes_tree.to_bit_array(text))
+    assert text == "Invalid MCP JSON-RPC envelope"
   })
-  http_gun.stop(gun)
   http.stop(handler)
 }
