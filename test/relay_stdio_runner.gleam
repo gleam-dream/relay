@@ -12,6 +12,7 @@ import json/blueprint/codec.{type Codec}
 import relay/runtime
 import relay/server
 import relay/stdio
+import relay/test_codec
 import relay/tool
 
 @external(erlang, "erlang", "halt")
@@ -32,8 +33,9 @@ fn get_marker(key: String, default: Bool) -> Bool
 const cancelled_marker = "relay_stdio_runner_cancelled"
 
 fn property(name: String, inner: Codec(a)) -> Codec(a) {
+  use <- codec.record
   use value <- codec.field(name, inner, get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn tools() -> List(tool.Tool(String)) {
@@ -70,11 +72,11 @@ fn tools() -> List(tool.Tool(String)) {
       }
     })
   let was_cancelled =
-    tool.define("was_cancelled", codec.success(Nil), codec.bool())
+    tool.define("was_cancelled", test_codec.no_input(), codec.bool())
     |> tool.handle(fn(_) { Ok(get_marker(cancelled_marker, False)) })
   // Logs, prints and lets a process crash while the server is serving.
   let noisy =
-    tool.define("noisy", codec.success(Nil), codec.bool())
+    tool.define("noisy", test_codec.no_input(), codec.bool())
     |> tool.handle(fn(_) {
       make_noise()
       Ok(True)

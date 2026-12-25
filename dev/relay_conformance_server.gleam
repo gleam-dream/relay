@@ -250,7 +250,7 @@ fn fixture_prompt(
 }
 
 fn no_input() -> codec.Codec(Nil) {
-  codec.success(Nil)
+  codec.record(fn() { codec.build(fn(_) { Nil }) })
 }
 
 fn test_tools() -> List(tool.Tool(Nil)) {
@@ -508,10 +508,11 @@ fn custom_header_tool() -> tool.Tool(Nil) {
       #("additionalProperties", value.Bool(False)),
     ])
   let input = {
+    use <- codec.record
     use payload <- codec.field("payload", codec.string(), get: fn(payload) {
       payload
     })
-    codec.success(payload)
+    codec.build(payload)
   }
   tool.define("test_custom_header", input, no_input())
   |> tool.with_description("Validates an x-mcp-header parameter")

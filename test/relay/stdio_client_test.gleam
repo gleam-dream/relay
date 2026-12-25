@@ -35,8 +35,9 @@ fn linked_heap_bytes() -> Int
 fn processes() -> List(process.Pid)
 
 fn milliseconds() -> Codec(Int) {
+  use <- codec.record
   use value <- codec.field("ms", codec.int(), get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn scripted(name: String) -> tool.Definition(Int, List(content.ContentBlock)) {
@@ -787,8 +788,9 @@ fn fill_the_pipe(peer: client.Client, deaf_for: Int) -> Nil {
 
 fn large() -> tool.Definition(String, List(content.ContentBlock)) {
   tool.define_content("mutate", {
+    use <- codec.record
     use text <- codec.field("text", codec.string(), get: fn(text) { text })
-    codec.success(text)
+    codec.build(text)
   })
 }
 

@@ -22,8 +22,9 @@ import sinal/correlation.{type Correlation}
 
 fn describe() -> tool.Definition(String, String) {
   let input = {
+    use <- codec.record
     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-    codec.success(name)
+    codec.build(name)
   }
   tool.define("describe", input, codec.string())
 }

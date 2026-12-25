@@ -20,8 +20,9 @@ import relay/subscriptions
 import relay/tool
 
 fn named_input() -> Codec(String) {
+  use <- codec.record
   use value <- codec.field("name", codec.string(), get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn echo_definition() -> tool.Definition(String, String) {

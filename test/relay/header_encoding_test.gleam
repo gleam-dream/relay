@@ -22,6 +22,7 @@ import relay/content
 import relay/http
 import relay/resources
 import relay/server
+import relay/test_codec
 import relay/testing
 import relay/tool
 
@@ -173,11 +174,12 @@ fn object_schema(properties: List(#(String, value.Value))) -> value.Value {
 fn any_arguments() -> codec.Codec(Nil) {
   let any = codec.value()
   let none = fn(_) { None }
+  use <- codec.record
   use _ <- codec.optional_field("region", any, get: none)
   use _ <- codec.optional_field("count", any, get: none)
   use _ <- codec.optional_field("dry", any, get: none)
   use _ <- codec.optional_field("target", any, get: none)
-  codec.success(Nil)
+  codec.build(fn(_) { Nil })
 }
 
 // Calls a tool whose schema annotates `region`, `count`, `dry` and the nested
@@ -302,7 +304,7 @@ fn raw_object() -> codec.Codec(value.Value) {
   codec.custom(
     encode: Ok,
     decode: Ok,
-    schema: option.from_result(codec.schema(codec.success(Nil))),
+    schema: option.from_result(codec.schema(test_codec.no_input())),
     placeholder: value.Object([]),
   )
 }

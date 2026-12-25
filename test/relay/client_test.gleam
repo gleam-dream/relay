@@ -27,6 +27,7 @@ import relay/resources
 import relay/server
 import relay/subscriptions
 import relay/telemetry
+import relay/test_codec
 import relay/testing
 import relay/tool
 import sinal
@@ -49,8 +50,9 @@ fn monotonic_ms() -> Int
 // --- fixtures ----------------------------------------------------------------
 
 fn property(name: String, inner: Codec(a)) -> Codec(a) {
+  use <- codec.record
   use value <- codec.field(name, inner, get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn named_input() -> Codec(String) {
@@ -86,11 +88,12 @@ fn slow_definition() -> tool.Definition(String, String) {
 }
 
 fn fail_error_codec() -> Codec(#(String, String)) {
+  use <- codec.record
   use code <- codec.field("code", codec.string(), get: fn(error) { error.0 })
   use message <- codec.field("message", codec.string(), get: fn(error) {
     error.1
   })
-  codec.success(#(code, message))
+  codec.build(fn(row) { #(code(row), message(row)) })
 }
 
 fn rich_annotations() -> content.Annotations {
@@ -877,7 +880,7 @@ pub fn stdio_cancellation_reaches_the_child_test() {
   // The child received notifications/cancelled: its handler saw the
   // cancellation and recorded it.
   let was_cancelled =
-    tool.define("was_cancelled", codec.success(Nil), codec.bool())
+    tool.define("was_cancelled", test_codec.no_input(), codec.bool())
   let assert Ok(client.Succeeded(True, _)) =
     wait_until_cancelled(peer, was_cancelled, 20)
   client.close(peer)
@@ -899,12 +902,12 @@ fn wait_until_cancelled(
 
 pub fn correlation_reaches_the_handler_and_client_telemetry_test() {
   let whoami =
-    tool.define("whoami", codec.success(Nil), codec.string())
+    tool.define("whoami", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       Ok(tool.complete(correlation.to_string(tool.correlation(call))))
     })
   let ask =
-    tool.define("ask", codec.success(Nil), codec.string())
+    tool.define("ask", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(_call, _) {
       Ok(
         tool.request_input(
@@ -945,7 +948,7 @@ pub fn correlation_reaches_the_handler_and_client_telemetry_test() {
     })
 
   let whoami_definition =
-    tool.define("whoami", codec.success(Nil), codec.string())
+    tool.define("whoami", test_codec.no_input(), codec.string())
   let assert Ok(client.Succeeded(seen, _)) =
     client.call(tagged, whoami_definition, Nil)
   let assert True = seen == correlation.to_string(tag)
@@ -959,7 +962,7 @@ pub fn correlation_reaches_the_handler_and_client_telemetry_test() {
   let assert Ok(client.InputRequired(_, _)) =
     client.call(
       tagged,
-      tool.define("ask", codec.success(Nil), codec.string()),
+      tool.define("ask", test_codec.no_input(), codec.string()),
       Nil,
     )
   let assert Error(client.RpcError(..)) =
@@ -1538,14 +1541,16 @@ fn input_peer(methods: List(tool.InputMethod)) -> client.Client {
 
 pub fn input_required_accepts_state_only_and_rejects_empty_result_test() {
   let peer = input_peer([])
-  let state_only = tool.define("state-only", codec.success(Nil), codec.string())
+  let state_only =
+    tool.define("state-only", test_codec.no_input(), codec.string())
   let assert Ok(client.InputRequired(continuation, requests)) =
     client.call(peer, state_only, Nil)
   let assert True = dict.is_empty(requests)
   let assert Ok(client.Succeeded("resumed", [])) =
     client.resume(continuation, dict.new())
 
-  let empty = tool.define("empty-requests", codec.success(Nil), codec.string())
+  let empty =
+    tool.define("empty-requests", test_codec.no_input(), codec.string())
   let assert Ok(client.InputRequired(empty_continuation, empty_requests)) =
     client.call(peer, empty, Nil)
   let assert True = dict.is_empty(empty_requests)
@@ -1553,7 +1558,7 @@ pub fn input_required_accepts_state_only_and_rejects_empty_result_test() {
     client.resume(empty_continuation, dict.new())
 
   // An input_required result needs inputRequests or requestState.
-  let invalid = tool.define("invalid", codec.success(Nil), codec.string())
+  let invalid = tool.define("invalid", test_codec.no_input(), codec.string())
   let assert Error(client.MalformedResponse(_)) =
     client.call(peer, invalid, Nil) |> reason_support.of
   client.close(peer)
@@ -1561,7 +1566,7 @@ pub fn input_required_accepts_state_only_and_rejects_empty_result_test() {
 
 pub fn content_only_continuation_test() {
   let peer = input_peer([tool.Roots])
-  let definition = tool.define_content("content-only", codec.success(Nil))
+  let definition = tool.define_content("content-only", test_codec.no_input())
   let assert Ok(client.InputRequired(continuation, requests)) =
     client.call(peer, definition, Nil)
   let assert Ok(tool.InputRequest(tool.Roots, value.Object([]))) =
@@ -1578,7 +1583,7 @@ pub fn content_only_continuation_test() {
 
 pub fn unadvertised_input_method_is_unsupported_test() {
   let peer = input_peer([tool.Elicitation])
-  let definition = tool.define_content("content-only", codec.success(Nil))
+  let definition = tool.define_content("content-only", test_codec.no_input())
   let assert Error(client.UnsupportedInputRequest("roots/list")) =
     client.call(peer, definition, Nil) |> reason_support.of
   client.close(peer)
@@ -2368,7 +2373,7 @@ pub fn stdio_client_concurrent_close_is_safe_test() {
 
 pub fn stdio_tool_call_close_is_a_closed_client_test() {
   let peer = input_peer([])
-  let definition = tool.define("slow", codec.success(Nil), codec.string())
+  let definition = tool.define("slow", test_codec.no_input(), codec.string())
   let done = process.new_subject()
   let _ =
     process.spawn(fn() {
@@ -2510,7 +2515,7 @@ pub fn refused_call_exposes_the_correlation_the_server_logged_test() {
 pub fn rpc_error_exposes_the_call_correlation_test() {
   let observed_by_server = process.new_subject()
   let probe =
-    tool.define("probe", codec.success(Nil), codec.string())
+    tool.define("probe", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       process.send(observed_by_server, tool.correlation(call))
       Ok(tool.complete("ok"))
@@ -2536,7 +2541,7 @@ pub fn rpc_error_exposes_the_call_correlation_test() {
 
   // A call the server accepts reaches the handler under the same value.
   let probe_definition =
-    tool.define("probe", codec.success(Nil), codec.string())
+    tool.define("probe", test_codec.no_input(), codec.string())
   let assert Ok(client.Succeeded("ok", _)) =
     client.call(client.with_correlation(peer, tag), probe_definition, Nil)
   let assert Ok(seen) = process.receive(observed_by_server, 1000)
