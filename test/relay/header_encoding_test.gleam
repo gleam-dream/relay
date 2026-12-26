@@ -4,7 +4,9 @@
 //// sends the ones a tool's schema asks for.
 
 import gleam/bit_array
+import gleam/bytes_tree
 import gleam/dict
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
@@ -653,13 +655,22 @@ fn tool_with(
   |> tool.with_input_schema(entry.1)
 }
 
+// A declaration as another server may publish it: nobody checked its schema.
 fn declaration_of(entry: #(String, value.Value)) -> tool.Declaration {
-  tool.declaration(tool_with(entry))
+  let plain = tool.define(entry.0, raw_object(), codec.string())
+  tool.Declaration(..tool.declaration(plain), input_schema: entry.1)
 }
 
-fn mixed_server() -> server.Server(Nil) {
+fn all_schemas() -> List(#(String, value.Value)) {
   list.append(invalid_schemas(), valid_schemas())
-  |> list.map(fn(entry) { tool_with(entry) |> tool.handle(fn(_) { Ok("ran") }) })
+}
+
+fn unmarked_server() -> server.Server(Nil) {
+  all_schemas()
+  |> list.map(fn(entry) {
+    tool.define(entry.0, raw_object(), codec.string())
+    |> tool.handle(fn(_) { Ok("ran") })
+  })
   |> server.new
 }
 
@@ -672,13 +683,19 @@ fn listed(peer: client.Client) -> List(String) {
   list.map(tools, fn(found) { found.name }) |> list.sort(string.compare)
 }
 
+// A server that is not Relay's: it lists every schema above as it is and runs
+// each tool without looking at a header.
 fn over_http(use_peer: fn(client.Client) -> Nil) -> Nil {
-  let assert Ok(relay) = http.handler(http.new(mixed_server()))
+  let assert Ok(relay) = http.handler(http.new(unmarked_server()))
   let ports = process.new_subject()
   let assert Ok(_) =
     mist.new(fn(incoming: Request(mist.Connection)) {
       let assert Ok(buffered) = mist.read_body(incoming, 1_000_000)
-      http.handle(relay, buffered) |> response.map(mist.Bytes)
+      case request.get_header(buffered, "mcp-method") {
+        Ok("tools/list") -> foreign_listing(buffered.body)
+        _ -> http.handle(relay, buffered)
+      }
+      |> response.map(mist.Bytes)
     })
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
@@ -693,6 +710,42 @@ fn over_http(use_peer: fn(client.Client) -> Nil) -> Nil {
   use_peer(peer)
   client.close(peer)
   http.stop(relay)
+}
+
+fn foreign_listing(body: BitArray) -> Response(bytes_tree.BytesTree) {
+  let assert Ok(id) = json.parse_bits(body, decode.at(["id"], decode.string))
+  let tools =
+    list.map(all_schemas(), fn(entry) {
+      "{\"name\":\""
+      <> entry.0
+      <> "\",\"inputSchema\":"
+      <> value.to_string(entry.1)
+      <> "}"
+    })
+  let answer =
+    "{\"jsonrpc\":\"2.0\",\"id\":\""
+    <> id
+    <> "\",\"result\":{\"resultType\":\"complete\",\"ttlMs\":0,"
+    <> "\"cacheScope\":\"private\",\"tools\":["
+    <> string.join(tools, ",")
+    <> "]}}"
+  response.new(200)
+  |> response.set_header("content-type", "application/json")
+  |> response.set_body(bytes_tree.from_string(answer))
+}
+
+@external(erlang, "relay_ffi", "rescue_run")
+fn rescue(f: fn() -> a) -> Result(a, String)
+
+pub fn a_definition_refuses_an_annotation_that_mcp_does_not_allow_test() {
+  list.each(invalid_schemas(), fn(entry) {
+    let assert Error(_) = rescue(fn() { tool_with(entry) }) as entry.0
+    Nil
+  })
+  list.each(valid_schemas(), fn(entry) {
+    let definition = tool_with(entry)
+    assert tool.declaration(definition).input_schema == entry.1 as entry.0
+  })
 }
 
 pub fn http_listing_hides_only_tools_with_invalid_annotations_test() {
@@ -713,9 +766,6 @@ pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
       as entry.0
   })
   list.each(invalid_schemas(), fn(entry) {
-    let assert Error(typed) = client.call(peer, tool_with(entry), nothing)
-      as entry.0
-    let assert client.InvalidArguments(_) = client.reason(typed) as entry.0
     let assert Error(discovered) =
       client.call_discovered(peer, declaration_of(entry), nothing)
       as entry.0
@@ -724,10 +774,10 @@ pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
 }
 
 pub fn a_refused_tool_is_never_sent_test() {
-  let schema = one(annotated("number", "Ratio"))
-  use peer, seen <- with_mirroring_peer(schema, unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  let refused = declaration_of(#("mirrored", one(annotated("number", "Ratio"))))
   let assert Error(error) =
-    client.call(peer, mirrored_definition(schema), value.Object([]))
+    client.call_discovered(peer, refused, value.Object([]))
   let assert client.InvalidArguments(_) = client.reason(error)
   assert process.receive(seen, 100) == Error(Nil)
 }
@@ -748,10 +798,14 @@ pub fn client_refuses_a_value_that_has_no_header_form_test() {
 }
 
 pub fn in_process_client_ignores_annotations_test() {
-  let peer = testing.connect(mixed_server(), Nil)
-  assert listed(peer) == names(list.append(invalid_schemas(), valid_schemas()))
+  let peer = testing.connect(unmarked_server(), Nil)
   list.each(invalid_schemas(), fn(entry) {
-    assert ran(client.call(peer, tool_with(entry), value.Object([]))) as entry.0
+    assert ran(client.call_discovered(
+      peer,
+      declaration_of(entry),
+      value.Object([]),
+    ))
+      as entry.0
   })
   client.close(peer)
 }

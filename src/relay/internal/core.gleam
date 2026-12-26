@@ -14,6 +14,7 @@ import relay/content.{
   type ResourceContents,
 }
 import relay/internal/jsonrpc
+import relay/internal/parameter_header.{type InputSchema}
 import sinal/correlation.{type Correlation}
 
 // --- tools -------------------------------------------------------------------
@@ -34,7 +35,7 @@ pub type ToolInfo {
     name: String,
     title: Option(String),
     description: Option(String),
-    input_schema: Value,
+    input_schema: InputSchema,
     output_schema: Option(Value),
     hints: Hints,
     icons: List(Icon),

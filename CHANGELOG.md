@@ -51,10 +51,18 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   closed client it is `Unreachable`, also for a call that `client.close` ended,
   which was a `Cancellation`.
 
+- **`tool.with_input_schema` now panics when the schema holds an `x-mcp-header`
+  annotation that MCP does not allow.** The message names the tool and the
+  reason. The error used to show only over HTTP: the client hid the tool, or the
+  call was refused. **A tool that you use only over stdio or in process stops
+  too, although it worked until now.** The next entry lists what is invalid. The
+  [migration guide](docs/MIGRATION.md#an-invalid-header-annotation-stops-the-definition)
+  shows what to change.
+
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
   annotations, so a tool may disappear after you upgrade.** Nothing reports
-  a hidden tool. `call` and `call_discovered` refuse it with
-  `InvalidArguments` before sending anything. MCP 2026-07-28 requires a client
+  a hidden tool. `call_discovered` refuses it with `InvalidArguments` before
+  sending anything. MCP 2026-07-28 requires a client
   to leave these tools out. To find one, compare `list_tools` with
   `list_raw(client, "tools/list", "tools")`, then correct the annotation on
   the server. An annotation is invalid when:
@@ -69,7 +77,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   Stdio and in-process clients ignore these annotations, as before.
 
 - Over HTTP, an annotated argument that is not a string, boolean, integer or
-  null is refused with `InvalidArguments` before sending.
+  null is refused with `InvalidArguments` before sending. Such a call does not
+  emit `telemetry.client_call_event`, like other calls with invalid arguments.
 
 - An in-process call is cancelled when its caller exits, as on stdio. A listen
   stream is cancelled when the process that opened it exits, on stdio and in

@@ -235,3 +235,24 @@ The policy does not change by itself, so the same call is refused again. When th
 - A stopped HTTP Gun client is reported as `ConnectionClosed`, because HTTP Gun says the same while its supervisor restarts it. Bound the attempts of your loop, or stop the loop before you stop the client.
 
 `client.close` does not stop your HTTP Gun client, as before, so later calls through it are still sent and do not fail with `ClientClosed`.
+
+## An invalid header annotation stops the definition
+
+**What changed.** `tool.with_input_schema` panics when the schema holds an `x-mcp-header` annotation that MCP does not allow, for example on a `number`. The message names the tool and the reason. This does not depend on the transport, so a tool that you serve only over stdio or in process stops too, although it worked until now.
+
+**Why.** Nothing told the author of the tool. Over HTTP the client hid the tool or refused the call, and an endpoint could refuse every call to it.
+
+**What to do.** Correct the annotation, or remove it. The documentation of `client.list_tools` lists what is invalid.
+
+```gleam
+// Before: accepted, and refused only over HTTP. MCP allows no `number`.
+#("ratio", value.Object([
+  #("type", value.String("number")),
+  #("x-mcp-header", value.String("Ratio")),
+]))
+
+// After
+#("ratio", value.Object([#("type", value.String("number"))]))
+```
+
+A program that takes schemas from another server and publishes them again panics too when one holds such an annotation. Over HTTP, `client.list_tools` already leaves these tools out. Over stdio and in process it does not, and `client.list_raw` never does. Remove the annotation from such a schema before you publish it.
