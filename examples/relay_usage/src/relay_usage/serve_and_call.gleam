@@ -16,8 +16,9 @@ import relay/tool
 /// handler and the client call.
 pub fn greet() -> tool.Definition(String, String) {
   let input = {
+    use <- codec.record
     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-    codec.success(name)
+    codec.build(name)
   }
   tool.define("greet", input, codec.string())
   |> tool.with_description("Greets the user by name")
@@ -60,8 +61,10 @@ pub fn handle_failed_calls() -> Nil {
   let assert Ok(peer) = client.connect(config)
   http.stop(mcp)
   let assert Error(error) = client.call(peer, greet(), "Ada")
-  // Branch on the closed classification and the submission evidence, never on
-  // the message text, and log the correlation the call was sent with.
+  // Ask `is_retryable` whether to call again. The kind and the evidence classify
+  // the failure, for example for a message, and do not answer that. Never branch
+  // on the message text, and log the correlation the call was sent with.
+  let _again = client.is_retryable(error, idempotent: True)
   let _kind = client.kind(error)
   let _evidence = client.evidence(error)
   let line = client.describe_error(error)

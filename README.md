@@ -41,7 +41,11 @@ Add Relay and JSON Blueprint from Hex; add Sinal or HTTP Gun directly when your 
 gleam add relay json_blueprint@4
 ```
 
-Releases after Relay 0.4 require JSON Blueprint 4.x (`>= 4.0.0 and < 5.0.0`);
+The examples below are for the next release of Relay, which moves to the next major
+version of JSON Blueprint. For the released version, follow the
+[README of Relay 0.5.1](https://github.com/gleam-dream/relay/blob/v0.5.1/README.md).
+
+Relay 0.5 requires JSON Blueprint 4.x (`>= 4.0.0 and < 5.0.0`);
 Relay 0.3 and 0.4 require JSON Blueprint 3.x (`>= 3.0.0 and < 4.0.0`).
 Relay 0.3 requires Sinal 0.2
 (`>= 0.2.0 and < 0.3.0`) and HTTP Gun 0.4 (`>= 0.4.0 and < 0.5.0`). From Relay
@@ -89,8 +93,9 @@ import relay/tool
 /// handler and the client call.
 pub fn greet() -> tool.Definition(String, String) {
   let input = {
+    use <- codec.record
     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-    codec.success(name)
+    codec.build(name)
   }
   tool.define("greet", input, codec.string())
   |> tool.with_description("Greets the user by name")

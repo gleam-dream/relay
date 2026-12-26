@@ -20,8 +20,9 @@
 ////
 //// pub fn say_test() {
 ////   let input = {
+////     use <- codec.record
 ////     use text <- codec.field("text", codec.string(), get: fn(text) { text })
-////     codec.success(text)
+////     codec.build(text)
 ////   }
 ////   let say = tool.define("say", input, codec.string())
 ////   let peer = testing.connect(server.new([tool.handle(say, Ok)]), Nil)

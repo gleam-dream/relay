@@ -7,8 +7,8 @@
 //// because tool definitions are written in source code; `try_define` and
 //// `try_define_content` return a typed `DefineError` for definitions built
 //// from runtime data. The `with_*` setters add a title, a description, the
-//// four behavior hints, icons, `_meta`, required client capabilities, the
-//// arguments mirrored in HTTP headers and an explicit input schema.
+//// four behavior hints, icons, `_meta`, required client capabilities and an
+//// explicit input schema.
 ////
 //// The same `Definition` serves the server and the client: bind a handler
 //// with `handle`, `handle_with_error_renderer` or `handle_call` and pass the
@@ -22,8 +22,9 @@
 ////
 //// pub fn greet() -> tool.Tool(Nil) {
 ////   let input = {
+////     use <- codec.record
 ////     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-////     codec.success(name)
+////     codec.build(name)
 ////   }
 ////   tool.define("greet", input, codec.string())
 ////   |> tool.with_description("Greets the user by name")
@@ -426,46 +427,6 @@ pub fn with_input_schema(
     Error(detail) ->
       panic as {
         "relay/tool.with_input_schema: tool \"" <> info.name <> "\": " <> detail
-      }
-  }
-}
-
-/// Mirrors one argument in the `Mcp-Param-<header>` HTTP header, so a proxy can
-/// route on it without reading the body. `at` names the input property from the
-/// root, as in `["region"]` or `["target", "tenant"]`. Relay's HTTP client sends
-/// the header and its HTTP endpoint checks it; the other transports ignore it.
-///
-/// A client whose copy of the definition lacks the header is refused, so change
-/// both sides together. Call it after `with_input_schema`, which replaces the
-/// whole schema.
-///
-/// Panics when MCP does not allow the header: there is no such property, it is
-/// not a string, integer or boolean, the name is not an HTTP header name, or
-/// another property uses that name. Panics too when the property takes its type
-/// from a `$ref`, which is not followed.
-///
-/// ```gleam
-/// tool.define("query", input, output)
-/// |> tool.with_parameter_header(at: ["region"], header: "Region")
-/// ```
-pub fn with_parameter_header(
-  definition: Definition(input, output),
-  at path: List(String),
-  header header: String,
-) -> Definition(input, output) {
-  use info <- update_info(definition)
-  case parameter_header.annotate(info.input_schema, path, header) {
-    Ok(input_schema) -> core.ToolInfo(..info, input_schema:)
-    Error(detail) ->
-      panic as {
-        "relay/tool.with_parameter_header: tool \""
-        <> info.name
-        <> "\": header \""
-        <> header
-        <> "\" at \""
-        <> string.join(path, ".")
-        <> "\": MCP allows no x-mcp-header annotation "
-        <> detail
       }
   }
 }

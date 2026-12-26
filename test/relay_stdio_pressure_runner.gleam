@@ -19,8 +19,9 @@ fn halt(status: Int) -> Nil
 fn write_stderr(text: String) -> Result(Nil, String)
 
 fn property(name: String, inner: Codec(a)) -> Codec(a) {
+  use <- codec.record
   use value <- codec.field(name, inner, get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn tools() -> List(tool.Tool(Nil)) {

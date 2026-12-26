@@ -171,12 +171,13 @@ fn text(bytes: BitArray) -> String {
 }
 
 fn no_input() -> codec.Codec(Nil) {
-  codec.success(Nil)
+  codec.record(fn() { codec.build(fn(_) { Nil }) })
 }
 
 fn text_input() -> codec.Codec(String) {
+  use <- codec.record
   use text <- codec.field("text", codec.string(), get: fn(text) { text })
-  codec.success(text)
+  codec.build(text)
 }
 
 fn echo_definition() -> tool.Definition(String, String) {
@@ -1168,6 +1169,7 @@ pub fn an_input_codec_message_reaches_telemetry_not_the_client_test() {
   // The application's own check writes the value it refused into its
   // message, which must not be published.
   let pin = {
+    use <- codec.record
     use pin <- codec.field(
       "pin",
       codec.string()
@@ -1183,7 +1185,7 @@ pub fn an_input_codec_message_reaches_telemetry_not_the_client_test() {
         ),
       get: fn(pin) { pin },
     )
-    codec.success(pin)
+    codec.build(pin)
   }
   let unlock = tool.handle(tool.define("unlock", pin, codec.string()), Ok)
   let handler = mounted(http.new(server.new([unlock])))

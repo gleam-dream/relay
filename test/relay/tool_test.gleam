@@ -705,7 +705,8 @@ pub fn content_only_tool_does_not_need_output_codec_test() {
 }
 
 pub fn content_handler_can_reply_with_only_content_test() {
-  let definition = tool.define_content("advanced_content", codec.success(Nil))
+  let definition =
+    tool.define_content("advanced_content", test_codec.no_input())
   let peer =
     testing.connect(
       server.new([

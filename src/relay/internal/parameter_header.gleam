@@ -74,65 +74,6 @@ fn argument(arguments: Value, parameter: Parameter) -> Option(Value) {
   list.fold(parameter.path, Some(arguments), member)
 }
 
-/// This input schema with `x-mcp-header` set on the property that `path` names
-/// from the root. Fails when there is no such property, when its type is behind
-/// a `$ref`, and as `read` does.
-pub fn annotate(
-  schema: InputSchema,
-  path: List(String),
-  header: String,
-) -> Result(InputSchema, String) {
-  use annotated <- result.try(
-    at_property(schema.document, path, fn(property) {
-      case is_reference(value.Object(property)) {
-        True -> Error("on a property whose type is behind a $ref")
-        False ->
-          Ok(list.key_set(property, "x-mcp-header", value.String(header)))
-      }
-    }),
-  )
-  read(annotated)
-}
-
-// Whether a schema, or one of its alternatives, takes its type from elsewhere.
-fn is_reference(schema: Value) -> Bool {
-  member(Some(schema), "$ref") != None
-  || ["anyOf", "oneOf", "allOf"]
-  |> list.flat_map(schemas_of(schema, _))
-  |> list.any(is_reference)
-}
-
-const missing = "on a property that the input schema does not have"
-
-// Changes the members of the property schema that `path` names.
-fn at_property(
-  schema: Value,
-  path: List(String),
-  change: fn(List(#(String, Value))) -> Result(List(#(String, Value)), String),
-) -> Result(Value, String) {
-  case schema, path {
-    value.Object(members), [name, ..rest] -> {
-      use properties <- result.try(case list.key_find(members, "properties") {
-        Ok(value.Object(properties)) -> Ok(properties)
-        _ -> Error(missing)
-      })
-      use property <- result.try(
-        list.key_find(properties, name) |> result.replace_error(missing),
-      )
-      use changed <- result.map(case rest, property {
-        [], value.Object(members) -> change(members) |> result.map(value.Object)
-        [], _ -> Error(missing)
-        _, _ -> at_property(property, rest, change)
-      })
-      list.key_set(properties, name, changed)
-      |> value.Object
-      |> list.key_set(members, "properties", _)
-      |> value.Object
-    }
-    _, _ -> Error(missing)
-  }
-}
-
 /// Where a schema sits in its document. Only a property reached from the
 /// root through `properties` alone may be annotated.
 type Place {

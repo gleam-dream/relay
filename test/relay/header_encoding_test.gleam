@@ -13,7 +13,7 @@ import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{None}
 import gleam/string
 import json/blueprint/codec
 import json/blueprint/number
@@ -24,6 +24,7 @@ import relay/content
 import relay/http
 import relay/resources
 import relay/server
+import relay/test_codec
 import relay/testing
 import relay/tool
 
@@ -175,11 +176,12 @@ fn object_schema(properties: List(#(String, value.Value))) -> value.Value {
 fn any_arguments() -> codec.Codec(Nil) {
   let any = codec.value()
   let none = fn(_) { None }
+  use <- codec.record
   use _ <- codec.optional_field("region", any, get: none)
   use _ <- codec.optional_field("count", any, get: none)
   use _ <- codec.optional_field("dry", any, get: none)
   use _ <- codec.optional_field("target", any, get: none)
-  codec.success(Nil)
+  codec.build(fn(_) { Nil })
 }
 
 // Calls a tool whose schema annotates `region`, `count`, `dry` and the nested
@@ -304,7 +306,7 @@ fn raw_object() -> codec.Codec(value.Value) {
   codec.custom(
     encode: Ok,
     decode: Ok,
-    schema: option.from_result(codec.schema(codec.success(Nil))),
+    schema: option.from_result(codec.schema(test_codec.no_input())),
     placeholder: value.Object([]),
   )
 }
@@ -732,6 +734,9 @@ fn foreign_listing(body: BitArray) -> Response(bytes_tree.BytesTree) {
   |> response.set_body(bytes_tree.from_string(answer))
 }
 
+@external(erlang, "relay_ffi", "rescue_run")
+fn rescue(f: fn() -> a) -> Result(a, String)
+
 pub fn a_definition_refuses_an_annotation_that_mcp_does_not_allow_test() {
   list.each(invalid_schemas(), fn(entry) {
     let assert Error(_) = rescue(fn() { tool_with(entry) }) as entry.0
@@ -826,167 +831,4 @@ pub fn stdio_client_ignores_annotations_test() {
   assert found.name == "ratio"
   assert ran(client.call_discovered(peer, found, value.Object([])))
   client.close(peer)
-}
-
-// --- annotating a definition -------------------------------------------------
-
-type Order {
-  Order(region: String, count: Option(Int), dry: Option(Bool), tenant: String)
-}
-
-fn order_codec() -> codec.Codec(Order) {
-  use region <- codec.field("region", codec.string(), get: fn(o: Order) {
-    o.region
-  })
-  use count <- codec.optional_field("count", codec.int(), get: fn(o: Order) {
-    o.count
-  })
-  use dry <- codec.field("dry", codec.nullable(codec.bool()), get: fn(o: Order) {
-    o.dry
-  })
-  use tenant <- codec.field(
-    "target",
-    {
-      use tenant <- codec.field("tenant", codec.string(), get: fn(t) { t })
-      codec.success(tenant)
-    },
-    get: fn(o: Order) { o.tenant },
-  )
-  codec.success(Order(region:, count:, dry:, tenant:))
-}
-
-fn order() -> tool.Definition(Order, String) {
-  tool.define("order", order_codec(), codec.string())
-}
-
-fn annotated_order() -> tool.Definition(Order, String) {
-  order()
-  |> tool.with_parameter_header(at: ["region"], header: "Region")
-  |> tool.with_parameter_header(at: ["count"], header: "Count")
-  |> tool.with_parameter_header(at: ["dry"], header: "Dry-Run")
-  |> tool.with_parameter_header(at: ["target", "tenant"], header: "Tenant")
-}
-
-/// The annotated definition is all that a server and a client need: the
-/// headers go out, the endpoint checks them, and the codec still decodes.
-pub fn an_annotated_definition_works_over_http_test() {
-  let served =
-    tool.handle(annotated_order(), fn(order) { Ok(string.inspect(order)) })
-  let assert Ok(listener) = http.start(http.new(server.new([served])))
-  let assert Ok(config) =
-    client.http(
-      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
-    )
-  let assert Ok(peer) = client.connect(config)
-  list.each(
-    [
-      Order("eu", Some(3), Some(True), "acme"),
-      Order("日本語", None, None, "acme"),
-    ],
-    fn(order) {
-      let assert Ok(client.Succeeded(found, _)) =
-        client.call(peer, annotated_order(), order)
-      assert found == string.inspect(order)
-    },
-  )
-  // A client whose definition lacks the annotations sends no headers.
-  let assert Error(refused) =
-    client.call(peer, order(), Order("eu", None, None, "acme"))
-  let assert client.RpcError(-32_020, _, _) = client.reason(refused)
-  client.close(peer)
-  http.stop(listener)
-}
-
-pub fn an_annotation_changes_only_its_property_test() {
-  let annotate = fn(definition, header) {
-    tool.with_parameter_header(definition, at: ["target", "tenant"], header:)
-  }
-  let published = fn(definition) {
-    value.to_string(tool.declaration(definition).input_schema)
-  }
-  let once = published(annotate(order(), "Tenant"))
-  assert string.replace(once, ",\"x-mcp-header\":\"Tenant\"", "")
-    == published(order())
-  assert once != published(order())
-  // Setting it again replaces the name.
-  assert order() |> annotate("Old") |> annotate("Tenant") |> published == once
-}
-
-@external(erlang, "relay_ffi", "rescue_run")
-fn rescue(f: fn() -> a) -> Result(a, String)
-
-pub fn an_annotation_that_mcp_does_not_allow_panics_test() {
-  let ratio =
-    tool.define(
-      "ratio",
-      {
-        use ratio <- codec.field("ratio", codec.float(), get: fn(r) { r })
-        codec.success(ratio)
-      },
-      codec.string(),
-    )
-  let assert Error(_) =
-    rescue(fn() {
-      tool.with_parameter_header(ratio, at: ["ratio"], header: "Ratio")
-    })
-  list.each(
-    [
-      #([], "Region"),
-      #(["missing"], "Region"),
-      #(["target", "missing"], "Region"),
-      #(["region", "deeper"], "Region"),
-      #(["target"], "Target"),
-      #(["region"], ""),
-      #(["region"], "My Region"),
-      // `count` already uses this name, whatever its case.
-      #(["region"], "COUNT"),
-    ],
-    fn(entry) {
-      let assert Error(_) =
-        rescue(fn() {
-          order()
-          |> tool.with_parameter_header(at: ["count"], header: "Count")
-          |> tool.with_parameter_header(at: entry.0, header: entry.1)
-        })
-        as string.inspect(entry)
-    },
-  )
-}
-
-/// The type behind a reference is unknown here, so a call could fail later.
-pub fn an_annotation_on_a_reference_panics_test() {
-  let reference = value.Object([#("$ref", value.String("#/$defs/region"))])
-  list.each(
-    [
-      reference,
-      value.Object([
-        #(
-          "anyOf",
-          value.Array([
-            reference,
-            value.Object([#("type", value.String("null"))]),
-          ]),
-        ),
-      ]),
-    ],
-    fn(region) {
-      let definition =
-        order()
-        |> tool.with_input_schema(
-          value.Object([
-            #("type", value.String("object")),
-            #("properties", value.Object([#("region", region)])),
-          ]),
-        )
-      let assert Error(_) =
-        rescue(fn() {
-          tool.with_parameter_header(
-            definition,
-            at: ["region"],
-            header: "Region",
-          )
-        })
-      Nil
-    },
-  )
 }

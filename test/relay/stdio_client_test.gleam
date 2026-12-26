@@ -35,8 +35,9 @@ fn linked_heap_bytes() -> Int
 fn processes() -> List(process.Pid)
 
 fn milliseconds() -> Codec(Int) {
+  use <- codec.record
   use value <- codec.field("ms", codec.int(), get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn scripted(name: String) -> tool.Definition(Int, List(content.ContentBlock)) {
@@ -79,9 +80,9 @@ pub fn requests_after_close_fail_at_once_as_not_sent_test() {
     |> client.connect
   client.close(peer)
   let started = monotonic_ms()
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.call(peer, scripted("count"), 0) |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
   assert monotonic_ms() - started < 2000
 }
@@ -110,7 +111,7 @@ pub fn late_response_after_cancellation_is_dropped_test() {
 pub fn request_that_timed_out_while_waiting_is_never_written_test() {
   let peer = connect()
   let held = hold_the_child(peer)
-  let assert Error(client.TimedOut(_)) =
+  let assert Error(client.DeadlinePassed(_)) =
     peer
     |> client.with_deadline(deadline.after(duration.milliseconds(300)))
     |> client.call(scripted("mutate"), 0)
@@ -207,7 +208,7 @@ pub fn request_that_times_out_during_a_notification_wait_is_cancelled_test() {
     client.next_notification(subscription, duration.milliseconds(1500))
   // The request's timeout is not the end of the notification wait.
   assert monotonic_ms() - started >= 1400
-  let assert Ok(Error(client.TimedOut(_))) = process.receive(called, 1000)
+  let assert Ok(Error(client.DeadlinePassed(_))) = process.receive(called, 1000)
   // The child was told, its late answer was dropped, and it stays usable.
   assert answer(peer, "cancels") == "1"
   client.close_subscription(subscription)
@@ -244,7 +245,7 @@ pub fn listen_ends_at_its_view_deadline_test() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(1000)))
     |> client.listen([subscriptions.ToolsListChanged])
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   assert monotonic_ms() - started < 1500
@@ -311,9 +312,9 @@ pub fn stream_of_an_exited_child_is_closed_test() {
   let peer = connect()
   let assert Ok(subscription) =
     client.listen(peer, [subscriptions.ToolsListChanged])
-  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+  let assert Error(client.ClientClosed(client.MaybeSent)) =
     client.call(peer, scripted("exit"), 0) |> reason_support.of
-  assert next_reason(subscription) == client.ConnectionClosed(client.Completed)
+  assert next_reason(subscription) == client.ClientClosed(client.Completed)
   client.close(peer)
 }
 
@@ -336,7 +337,7 @@ pub fn stream_that_ended_was_completed_test() {
       process.sleep(200)
       client.call(peer, scripted("exit"), 0)
     })
-  let assert Error(client.ConnectionClosed(client.Completed)) =
+  let assert Error(client.ClientClosed(client.Completed)) =
     client.next_notification(waiting, duration.seconds(4)) |> reason_support.of
   client.close(peer)
 
@@ -344,7 +345,7 @@ pub fn stream_that_ended_was_completed_test() {
   let assert Ok(left_open) =
     client.listen(peer, [subscriptions.ToolsListChanged])
   client.close(peer)
-  assert next_reason(left_open) == client.ConnectionClosed(client.Completed)
+  assert next_reason(left_open) == client.ClientClosed(client.Completed)
 }
 
 fn next_reason(subscription: client.Subscription) -> client.Reason {
@@ -577,10 +578,9 @@ pub fn stream_past_its_bound_ends_alone_test() {
 pub fn unread_notifications_survive_the_child_test() {
   let peer = connect()
   let stream = listen(peer)
-  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+  let assert Error(client.ClientClosed(client.MaybeSent)) =
     client.call(peer, scripted("flood-exit"), 3) |> reason_support.of
-  assert drain(stream, 0)
-    == #(3, Error(client.ConnectionClosed(client.Completed)))
+  assert drain(stream, 0) == #(3, Error(client.ClientClosed(client.Completed)))
   client.close(peer)
 }
 
@@ -599,7 +599,7 @@ pub fn frames_that_name_no_exchange_are_dropped_test() {
 pub fn timed_out_call_ends_only_itself_test() {
   let peer = connect()
   assert answer(peer, "count") == "0"
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.call(scripted("late"), 0)
     |> reason_support.of
@@ -609,7 +609,7 @@ pub fn timed_out_call_ends_only_itself_test() {
 
 pub fn timed_out_listen_ends_only_itself_test() {
   let peer = connect_with("silent")
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])
     |> reason_support.of
@@ -659,9 +659,9 @@ pub fn invalid_output_before_the_first_call_sends_nothing_test() {
     |> client.connect
   let assert Ok(detail) = process.receive(rejected, 2000)
   assert string.contains(detail, "JSON")
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
   // The second bad line follows a connection that is already closed.
   let assert Error(Nil) = process.receive(rejected, 100)
@@ -689,7 +689,7 @@ pub fn invalid_output_ends_a_waiting_call_as_not_sent_test() {
       let assert Ok(Error(reason)) = process.receive(reasons, 4000)
       reason
     })
-  assert list.contains(ended, client.ConnectionClosed(client.NotSent))
+  assert list.contains(ended, client.ClientClosed(client.NotSent))
   assert list.any(ended, fn(reason) {
     case reason {
       client.MalformedResponse(_) -> True
@@ -718,7 +718,7 @@ pub fn slow_observer_of_rejected_output_holds_nobody_test() {
     |> client.connect
   let assert Ok(Nil) = process.receive(entered, 2000)
   let started = monotonic_ms()
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.discover(peer) |> reason_support.of
   client.close(peer)
   assert monotonic_ms() - started < 1000
@@ -747,7 +747,7 @@ pub fn client_closed_during_a_read_reports_the_end_of_the_stream_test() {
       process.sleep(200)
       client.close(peer)
     })
-  let assert Error(client.ConnectionClosed(client.Completed)) =
+  let assert Error(client.ClientClosed(client.Completed)) =
     client.next_notification(stream, duration.seconds(3)) |> reason_support.of
 }
 
@@ -778,9 +778,9 @@ fn fill_the_pipe(peer: client.Client, deaf_for: Int) -> Nil {
   let brief = fn() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
   }
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.call(brief(), scripted("deaf"), deaf_for) |> reason_support.of
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.call(brief(), large(), string.repeat("x", 300_000))
     |> reason_support.of
   Nil
@@ -788,8 +788,9 @@ fn fill_the_pipe(peer: client.Client, deaf_for: Int) -> Nil {
 
 fn large() -> tool.Definition(String, List(content.ContentBlock)) {
   tool.define_content("mutate", {
+    use <- codec.record
     use text <- codec.field("text", codec.string(), get: fn(text) { text })
-    codec.success(text)
+    codec.build(text)
   })
 }
 
@@ -805,7 +806,7 @@ pub fn full_pipe_does_not_hold_what_the_child_sends_test() {
 pub fn request_behind_a_full_pipe_is_not_sent_test() {
   let peer = connect()
   fill_the_pipe(peer, 1500)
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
     |> client.call(large(), string.repeat("x", 300_000))
     |> reason_support.of
@@ -829,12 +830,12 @@ pub fn connection_lost_with_a_full_pipe_fails_later_calls_at_once_test() {
       }
       let assert Error(lost) = call(600_000)
       assert case lost {
-        client.ConnectionClosed(client.MaybeSent)
-        | client.MalformedResponse(..) -> True
+        client.ClientClosed(client.MaybeSent) | client.MalformedResponse(..) ->
+          True
         _ -> False
       }
         as string.inspect(lost)
-      assert call(1) == Error(client.ConnectionClosed(client.NotSent))
+      assert call(1) == Error(client.ClientClosed(client.NotSent))
       client.close(peer)
     },
   )
@@ -857,7 +858,7 @@ pub fn unread_stream_ends_at_its_deadline_test() {
   process.sleep(500)
   // The child is told although nobody reads.
   assert answer(peer, "cancels") == "1"
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.next_notification(stream, duration.milliseconds(100))
     |> reason_support.of
   client.close(peer)
@@ -951,7 +952,7 @@ pub fn waiting_call_goes_on_when_the_one_before_it_times_out_test() {
     })
   process.sleep(100)
   assert answer(peer, "cancels") == "1"
-  let assert Ok(Error(client.TimedOut(client.MaybeSent))) =
+  let assert Ok(Error(client.DeadlinePassed(client.MaybeSent))) =
     process.receive(ended, 1000)
   client.close(peer)
 }
@@ -960,7 +961,7 @@ pub fn work_that_already_ended_is_never_written_test() {
   let peer = connect()
   let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.call(expired, scripted("mutate"), 0) |> reason_support.of
   use token <- cancellation.with_token
   cancellation.cancel(token)

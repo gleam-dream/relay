@@ -16,11 +16,13 @@ import mist
 import relay/client
 import relay/http
 import relay/server
+import relay/subscriptions
 import relay/tool
 
 fn named_input() -> Codec(String) {
+  use <- codec.record
   use value <- codec.field("name", codec.string(), get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn echo_definition() -> tool.Definition(String, String) {
@@ -172,5 +174,31 @@ pub fn call_finds_a_response_whose_blank_line_ends_in_the_next_chunk_test() {
 
   let assert Ok(client.Succeeded("echo: split", _)) =
     client.call(peer, echo_definition(), "split")
+  client.close(peer)
+}
+
+// The server answered 200 and closed the stream without a word about the
+// subscription, so the client cannot know what became of the request.
+pub fn listen_whose_stream_ends_before_its_first_event_is_in_doubt_test() {
+  let seen = process.new_subject()
+  let peer = connect_port(start_chunked_server(seen, Ends, fn(_) { [] }))
+
+  let assert Error(ended) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  assert client.reason(ended) == client.ConnectionClosed(client.MaybeSent)
+  client.close(peer)
+}
+
+// A comment is no event: it confirms nothing.
+pub fn listen_whose_stream_ends_after_a_comment_is_in_doubt_test() {
+  let seen = process.new_subject()
+  let peer =
+    connect_port(
+      start_chunked_server(seen, Ends, fn(_) { [": keepalive\n\n"] }),
+    )
+
+  let assert Error(ended) =
+    client.listen(peer, [subscriptions.ToolsListChanged])
+  assert client.reason(ended) == client.ConnectionClosed(client.MaybeSent)
   client.close(peer)
 }
