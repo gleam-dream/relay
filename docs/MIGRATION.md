@@ -255,4 +255,4 @@ The policy does not change by itself, so the same call is refused again. When th
 #("ratio", value.Object([#("type", value.String("number"))]))
 ```
 
-A program that takes schemas from another server and publishes them again panics too when one holds such an annotation. Over HTTP, `client.list_tools` already leaves these tools out. Over stdio and in process it does not, and `client.list_raw` never does. Remove the annotation from such a schema before you publish it.
+A program that takes schemas from another server and publishes them again panics too when one holds such an annotation. Over HTTP, `client.list_tools` already leaves these tools out, and `telemetry.client_tool_hidden_event` reports each one. Over stdio and in process `client.list_tools` still returns them, and so does `client.list_raw` everywhere. Remove the annotation from such a schema before you publish it.

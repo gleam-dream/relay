@@ -53,6 +53,8 @@ pub fn event_names_test() {
   |> should.equal(["relay", "client", "call"])
   sinal.name(telemetry.client_output_rejected_event())
   |> should.equal(["relay", "client", "output_rejected"])
+  sinal.name(telemetry.client_tool_hidden_event())
+  |> should.equal(["relay", "client", "tool_hidden"])
 }
 
 pub fn frame_rejected_observation_test() {
