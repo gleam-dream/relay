@@ -60,12 +60,13 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   shows what to change.
 
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
-  annotations, so a tool may disappear after you upgrade.** Nothing reports
-  a hidden tool. `call_discovered` refuses it with `InvalidArguments` before
-  sending anything. MCP 2026-07-28 requires a client
-  to leave these tools out. To find one, compare `list_tools` with
-  `list_raw(client, "tools/list", "tools")`, then correct the annotation on
-  the server. An annotation is invalid when:
+  annotations, so a tool may disappear after you upgrade.** MCP 2026-07-28
+  requires a client to leave these tools out. `call_discovered` refuses such a
+  tool with `InvalidArguments` before sending anything. The new event
+  `telemetry.client_tool_hidden_event` reports each hidden tool of each listing,
+  with its name and the reason. `list_raw(client, "tools/list", "tools")` still
+  shows the tool. Correct the annotation on the server. An annotation is invalid
+  when:
   - its value is not a string, is empty, or is not an HTTP header name;
   - two properties use the same name, ignoring case;
   - its property states a type other than string, integer or boolean. A

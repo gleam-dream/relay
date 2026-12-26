@@ -2239,13 +2239,7 @@ pub fn call_discovered(
     value.Object(_) -> {
       use mirrored <- result.try(
         parameter_headers(client, call, fn() {
-          use schema <- result.try(
-            parameter_header.read(declaration.input_schema)
-            |> result.map_error(fn(detail) {
-              "the tool's input schema has an x-mcp-header annotation "
-              <> detail
-            }),
-          )
+          use schema <- result.try(read_schema(declaration))
           parameter_header.encode(schema, arguments)
         }),
       )
@@ -2576,12 +2570,25 @@ fn tool_declaration_decoder() -> Decoder(tool.Declaration) {
   ))
 }
 
+// The input schema of a tool that another server declared. The error says why
+// an HTTP client must not use the tool.
+fn read_schema(
+  declaration: tool.Declaration,
+) -> Result(parameter_header.InputSchema, String) {
+  parameter_header.read(declaration.input_schema)
+  |> result.map_error(fn(detail) {
+    "the tool's input schema has an x-mcp-header annotation " <> detail
+  })
+}
+
 /// Every tool the server lists, across all pages.
 ///
 /// Over HTTP, a tool with an invalid `x-mcp-header` annotation in its input
-/// schema is left out without a warning, as MCP requires, and
-/// `call_discovered` refuses it with `InvalidArguments`. `list_raw` still
-/// shows it. Relay's own servers cannot publish such a tool: `relay/tool`
+/// schema is left out, as MCP requires, and `call_discovered` refuses it with
+/// `InvalidArguments`. The result does not say that a tool is missing. Each
+/// listing emits `relay/telemetry.client_tool_hidden_event` once for each tool
+/// it leaves out, with the tool's name and the reason. `list_raw` still shows
+/// the tool. Relay's own servers cannot publish such a tool: `relay/tool`
 /// refuses the definition. An annotation is invalid when:
 ///
 /// - its value is not a string, is empty, or is not an HTTP header name;
@@ -2603,7 +2610,17 @@ pub fn list_tools(client: Client) -> Result(List(tool.Declaration), Error) {
   case client.config.target {
     HttpTarget(..) ->
       list.filter(tools, fn(found) {
-        result.is_ok(parameter_header.read(found.input_schema))
+        case read_schema(found) {
+          Ok(_) -> True
+          Error(detail) -> {
+            emit.client_tool_hidden(telemetry.ClientToolHiddenMeta(
+              tool: found.name,
+              detail:,
+              client: client.config.label,
+            ))
+            False
+          }
+        }
       })
     StdioTarget(_) | InProcessTarget(_) -> tools
   }

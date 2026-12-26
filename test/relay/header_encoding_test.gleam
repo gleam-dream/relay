@@ -13,7 +13,7 @@ import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/string
 import json/blueprint/codec
 import json/blueprint/number
@@ -24,9 +24,11 @@ import relay/content
 import relay/http
 import relay/resources
 import relay/server
+import relay/telemetry
 import relay/test_codec
 import relay/testing
 import relay/tool
+import sinal
 
 const spaced = "file:///notes/a%20b.md"
 
@@ -706,7 +708,8 @@ fn over_http(use_peer: fn(client.Client) -> Nil) -> Nil {
   let assert Ok(port) = process.receive(ports, 2000)
   let assert Ok(config) =
     client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(peer) =
+    config |> client.with_label("foreign-http") |> client.connect
   use_peer(peer)
   client.close(peer)
   http.stop(relay)
@@ -755,6 +758,51 @@ pub fn http_listing_hides_only_tools_with_invalid_annotations_test() {
   let assert Ok(raw) = client.list_raw(peer, "tools/list", "tools")
   assert list.length(raw)
     == list.length(valid_schemas()) + list.length(invalid_schemas())
+}
+
+// What the clients with this label report as hidden while `run` runs. An event
+// is emitted in the process that lists, so all have arrived when `run` ends.
+fn hidden_during(
+  label: String,
+  run: fn() -> a,
+) -> List(telemetry.ClientToolHiddenMeta) {
+  let events = process.new_subject()
+  let attachment =
+    sinal.observe(telemetry.client_tool_hidden_event(), fn(_, meta) {
+      case meta.client == Some(label) {
+        True -> process.send(events, meta)
+        False -> Nil
+      }
+    })
+  let _ = run()
+  let assert Ok(Nil) = sinal.detach(attachment)
+  received(events, [])
+}
+
+fn received(events: Subject(a), earlier: List(a)) -> List(a) {
+  case process.receive(events, 0) {
+    Ok(event) -> received(events, [event, ..earlier])
+    Error(Nil) -> list.reverse(earlier)
+  }
+}
+
+pub fn each_http_listing_reports_every_tool_it_hides_test() {
+  use peer <- over_http
+  let list_once = fn() {
+    let hidden = hidden_during("foreign-http", fn() { client.list_tools(peer) })
+    assert list.sort(list.map(hidden, fn(meta) { meta.tool }), string.compare)
+      == names(invalid_schemas())
+    let assert Ok(found) = list.find(hidden, fn(meta) { meta.tool == "number" })
+    assert found.detail
+      == "the tool's input schema has an x-mcp-header annotation on a property that is not a string, integer or boolean"
+  }
+  list_once()
+  list_once()
+  // The raw listing hides nothing, so it reports nothing.
+  assert hidden_during("foreign-http", fn() {
+      client.list_raw(peer, "tools/list", "tools")
+    })
+    == []
 }
 
 pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
@@ -826,9 +874,12 @@ for line in sys.stdin:
 
 pub fn stdio_client_ignores_annotations_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["-c", stdio_peer]) |> client.connect
+    client.stdio("python3", ["-c", stdio_peer])
+    |> client.with_label("foreign-stdio")
+    |> client.connect
   let assert Ok([found]) = client.list_tools(peer)
   assert found.name == "ratio"
+  assert hidden_during("foreign-stdio", fn() { client.list_tools(peer) }) == []
   assert ran(client.call_discovered(peer, found, value.Object([])))
   client.close(peer)
 }
