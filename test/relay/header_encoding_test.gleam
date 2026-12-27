@@ -309,7 +309,6 @@ fn raw_object() -> codec.Codec(value.Value) {
     encode: Ok,
     decode: Ok,
     schema: option.from_result(codec.schema(test_codec.no_input())),
-    placeholder: value.Object([]),
   )
 }
 

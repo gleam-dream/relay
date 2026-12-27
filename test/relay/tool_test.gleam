@@ -108,7 +108,6 @@ pub fn missing_output_schema_admission_rejection_test() {
       encode: fn(_x: String) { Ok(value.String("ok")) },
       decode: fn(_v: value.Value) { Ok("ok") },
       schema: None,
-      placeholder: "ok",
     )
   tool.try_define("bad_schema_tool", text_input("in"), broken_codec)
   |> should.equal(Error(tool.MissingOutputSchema("bad_schema_tool")))
@@ -120,7 +119,6 @@ pub fn try_define_returns_every_define_error_test() {
       encode: fn(_x: String) { Ok(value.String("ok")) },
       decode: fn(_v: value.Value) { Ok("ok") },
       schema: None,
-      placeholder: "ok",
     )
   let long = string.repeat("a", 129)
   tool.try_define("", text_input("a"), codec.string())
