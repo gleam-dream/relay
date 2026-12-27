@@ -1181,7 +1181,6 @@ pub fn an_input_codec_message_reaches_telemetry_not_the_client_test() {
             }
           },
           encode: Ok,
-          placeholder: "0000",
         ),
       get: fn(pin) { pin },
     )
