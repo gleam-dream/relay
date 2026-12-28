@@ -75,7 +75,7 @@ pub fn run() -> Nil {
     }
   }
   let subject =
-    tool.define("subject", codec.success(Nil), codec.string())
+    tool.define("subject", no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       let claims: Claims = tool.context(call)
       Ok(tool.complete(claims.subject))
@@ -138,4 +138,9 @@ pub fn run() -> Nil {
 pub fn main() -> Nil {
   run()
   io.println("protect: ok")
+}
+
+/// The input of a tool without arguments.
+fn no_input() -> codec.Codec(Nil) {
+  codec.record(fn() { codec.build(fn(_) { Nil }) })
 }

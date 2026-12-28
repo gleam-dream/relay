@@ -132,7 +132,7 @@ pub fn a_child_that_exits_leaves_nothing_behind_test_() {
   assert alive(group)
   assert wait_until_gone(group, 40)
   let assert Error(error) = client.discover(peer)
-  let assert client.ConnectionClosed(client.NotSent) = client.reason(error)
+  let assert client.ClientClosed(client.NotSent) = client.reason(error)
   client.close(peer)
 }
 

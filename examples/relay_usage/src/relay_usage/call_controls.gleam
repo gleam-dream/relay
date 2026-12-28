@@ -25,8 +25,9 @@ import relay/tool
 
 fn greet() -> tool.Definition(String, String) {
   let input = {
+    use <- codec.record
     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-    codec.success(name)
+    codec.build(name)
   }
   tool.define("greet", input, codec.string())
 }
@@ -50,7 +51,7 @@ pub fn call_with_budget(
 /// refreshing token source plugs in. The server's context builder sees them.
 pub fn headers_reach_the_server() -> Nil {
   let echo_header =
-    tool.define("header", codec.success(Nil), codec.string())
+    tool.define("header", no_input(), codec.string())
     |> tool.handle_call(fn(call, _) { Ok(tool.complete(tool.context(call))) })
   let assert Ok(mcp) =
     http.new_with_context(server.new([echo_header]), fn(req) {
@@ -66,7 +67,7 @@ pub fn headers_reach_the_server() -> Nil {
   let config =
     client.with_headers(config, fn() { [#("x-demo", "from-client")] })
   let assert Ok(peer) = client.connect(config)
-  let definition = tool.define("header", codec.success(Nil), codec.string())
+  let definition = tool.define("header", no_input(), codec.string())
   let assert Ok(client.Succeeded("from-client", _)) =
     client.call(peer, definition, Nil)
   client.close(peer)
@@ -111,4 +112,9 @@ pub fn run() -> Nil {
 pub fn main() -> Nil {
   run()
   io.println("call_controls: ok")
+}
+
+/// The input of a tool without arguments.
+fn no_input() -> codec.Codec(Nil) {
+  codec.record(fn() { codec.build(fn(_) { Nil }) })
 }

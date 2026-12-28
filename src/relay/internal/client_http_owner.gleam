@@ -1,15 +1,21 @@
 //// Owns one HTTP client's header acquisition and opening budget. The caller
 //// retains its HTTP Gun body; this process supplies only cancellation.
 
+import gleam/bool
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import http_gun
 import http_gun/cancellation.{type Token}
+import http_gun/config as gun_config
 import relay/internal/wait
 
 pub type Failure {
-  TimedOut
+  /// The time to open the request ran out.
+  OpeningExpired
   Cancelled
+  /// The client was closed, or the process that connected it exited.
+  PeerClosed
   HeadersFailed
 }
 
@@ -36,11 +42,10 @@ type State {
   State(
     owner: Owner,
     caller: process.Monitor,
-    peer: Option(process.Monitor),
+    peer: Option(Pid),
     worker: Option(#(Pid, process.Monitor)),
     phase: Phase,
     opening_deadline: Int,
-    stream_deadline: Option(Int),
     cancellation: Option(Token),
   )
 }
@@ -48,23 +53,46 @@ type State {
 @external(erlang, "relay_ffi", "rescue_run")
 fn rescue(run: fn() -> a) -> Result(a, String)
 
-// The owned HTTP peer has one explicit close signal. Borrowed clients do not.
-pub fn peer_lifetime() -> Pid {
-  let parent = process.self()
-  process.spawn_unlinked(fn() {
-    let monitor = process.monitor(parent)
-    let _ =
-      process.new_selector()
-      |> process.select_specific_monitor(monitor, fn(_) { Nil })
-      |> process.selector_receive_forever
-    Nil
-  })
+/// Starts the HTTP Gun client that Relay owns, and the process that stands for
+/// it. That process ends at `close_peer`, or when the HTTP Gun client or the
+/// connecting process ends, and it always stops the HTTP Gun client first. A
+/// crash of the HTTP Gun client still reaches the connecting process.
+pub fn start_peer(
+  settings: gun_config.Config,
+) -> Result(#(http_gun.Client, Pid), http_gun.StartError) {
+  let reply = process.new_subject()
+  let pid =
+    process.spawn(fn() {
+      process.trap_exits(True)
+      let started = http_gun.start(settings)
+      process.send(reply, started)
+      use gun <- result.map(started)
+      let exit =
+        process.new_selector()
+        |> process.select_trapped_exits(fn(exit) { exit })
+        |> process.selector_receive_forever
+      http_gun.stop(gun)
+      use <- bool.guard(exit.reason == process.Normal, Nil)
+      process.kill(process.self())
+    })
+  wait.for(reply, from: pid, limit: wait.unlimited, sending: fn() { Nil })
+  |> result.unwrap(Error(http_gun.StartFailed))
+  |> result.map(fn(gun) { #(gun, pid) })
+}
+
+/// Closes the client, and returns when nothing of it is left.
+pub fn close_peer(pid: Pid) -> Nil {
+  ended(pid, fn() { process.send_exit(pid) })
+}
+
+fn ended(pid: Pid, after: fn() -> Nil) -> Nil {
+  let _ = wait.for(process.new_subject(), pid, wait.unlimited, after)
+  Nil
 }
 
 pub fn acquire(
   headers: fn() -> List(#(String, String)),
   opening_deadline: Int,
-  stream_deadline: Option(Int),
   cancellation: Option(Token),
   peer: Option(Pid),
 ) -> Result(#(List(#(String, String)), Owner), Failure) {
@@ -77,18 +105,23 @@ pub fn acquire(
       use token <- cancellation.with_token
       let commands = process.new_subject()
       let owner = Owner(commands, process.self(), token)
+      // Wakes the owner; `failure` looks at the peer itself.
+      let _ = option.map(peer, process.monitor)
+      let state =
+        State(
+          owner,
+          parent,
+          peer,
+          None,
+          Acquiring(reply),
+          opening_deadline,
+          cancellation,
+        )
+      // No headers are computed for a call that has already ended.
+      use <- bool.lazy_guard(failure(state) != None, fn() { loop(state) })
       let worker =
         process.spawn(fn() { process.send(commands, Headers(rescue(headers))) })
-      loop(State(
-        owner,
-        parent,
-        option.map(peer, process.monitor),
-        Some(#(worker, process.monitor(worker))),
-        Acquiring(reply),
-        opening_deadline,
-        stream_deadline,
-        cancellation,
-      ))
+      loop(State(..state, worker: Some(#(worker, process.monitor(worker)))))
     })
   wait.for(reply, from: pid, limit: wait.unlimited, sending: fn() { Nil })
   |> result.unwrap(Error(HeadersFailed))
@@ -103,8 +136,7 @@ pub fn finish(owner: Owner) -> Option(Failure) {
     ask(owner, Finish)
     |> result.unwrap(Some(Cancelled))
   // Nothing of the request outlives this call.
-  let _ =
-    wait.for(process.new_subject(), owner.pid, wait.unlimited, fn() { Nil })
+  ended(owner.pid, fn() { Nil })
   reason
 }
 
@@ -123,17 +155,21 @@ fn ask(
 
 fn limit(state: State) -> wait.Limit {
   case state.phase {
-    Streaming -> wait.Limit(state.stream_deadline, state.cancellation)
-    Stopped(_) -> wait.unlimited
+    // HTTP Gun keeps the deadline and the token of an established stream.
+    Streaming | Stopped(_) -> wait.unlimited
     Acquiring(_) | Opening ->
       wait.Limit(Some(state.opening_deadline), state.cancellation)
   }
 }
 
 fn failure(state: State) -> Option(Failure) {
+  let peer_closed =
+    option.map(state.peer, fn(pid) { !process.is_alive(pid) })
+    |> option.unwrap(False)
   case state.phase, wait.ended(limit(state)) {
     Stopped(reason), _ -> Some(reason)
-    _, Some(wait.Expired) -> Some(TimedOut)
+    _, _ if peer_closed -> Some(PeerClosed)
+    _, Some(wait.Expired) -> Some(OpeningExpired)
     _, Some(_) -> Some(Cancelled)
     _, None -> None
   }
@@ -177,19 +213,12 @@ fn receive(state: State) -> Nil {
     // `failure` tells why.
     Error(_) -> loop(state)
     Ok(Down(process.ProcessDown(monitor: monitor, ..))) ->
-      case monitor == state.caller, state.peer == Some(monitor), state.phase {
-        True, _, _ -> stop_worker(state.worker)
-        False, True, Acquiring(reply) -> {
-          stop_worker(state.worker)
-          process.send(reply, Error(Cancelled))
-        }
-        False, True, _ -> {
-          cancellation.cancel(state.owner.token)
-          loop(State(..state, phase: Stopped(Cancelled)))
-        }
-        False, False, Acquiring(reply) ->
+      case state.phase, state.worker {
+        _, worker if monitor == state.caller -> stop_worker(worker)
+        Acquiring(reply), Some(#(_, worker)) if monitor == worker ->
           process.send(reply, Error(HeadersFailed))
-        False, False, _ -> loop(state)
+        // The peer is gone, which `failure` tells.
+        _, _ -> loop(state)
       }
     Ok(Down(process.PortDown(..))) -> loop(state)
     Ok(LinkedExit(_)) -> loop(state)

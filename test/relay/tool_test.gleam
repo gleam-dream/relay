@@ -108,7 +108,6 @@ pub fn missing_output_schema_admission_rejection_test() {
       encode: fn(_x: String) { Ok(value.String("ok")) },
       decode: fn(_v: value.Value) { Ok("ok") },
       schema: None,
-      placeholder: "ok",
     )
   tool.try_define("bad_schema_tool", text_input("in"), broken_codec)
   |> should.equal(Error(tool.MissingOutputSchema("bad_schema_tool")))
@@ -120,7 +119,6 @@ pub fn try_define_returns_every_define_error_test() {
       encode: fn(_x: String) { Ok(value.String("ok")) },
       decode: fn(_v: value.Value) { Ok("ok") },
       schema: None,
-      placeholder: "ok",
     )
   let long = string.repeat("a", 129)
   tool.try_define("", text_input("a"), codec.string())
@@ -343,8 +341,19 @@ pub fn with_required_client_capabilities_refuses_undeclared_clients_test() {
 pub fn schema_override_changes_discovery_but_codec_still_validates_test() {
   let override =
     value.Object([
+      #(
+        "properties",
+        value.Object([
+          #(
+            "input",
+            value.Object([
+              #("type", value.String("string")),
+              #("x-mcp-header", value.String("Trace")),
+            ]),
+          ),
+        ]),
+      ),
       #("type", value.String("object")),
-      #("x-mcp-header", value.String("X-Trace")),
     ])
   let definition =
     tool.define("overridden", text_input("input"), codec.string())
@@ -694,7 +703,8 @@ pub fn content_only_tool_does_not_need_output_codec_test() {
 }
 
 pub fn content_handler_can_reply_with_only_content_test() {
-  let definition = tool.define_content("advanced_content", codec.success(Nil))
+  let definition =
+    tool.define_content("advanced_content", test_codec.no_input())
   let peer =
     testing.connect(
       server.new([

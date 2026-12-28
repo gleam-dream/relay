@@ -16,8 +16,9 @@ import relay/tool
 
 fn double() -> tool.Definition(Int, Int) {
   let input = {
+    use <- codec.record
     use n <- codec.field("n", codec.int(), get: fn(n) { n })
-    codec.success(n)
+    codec.build(n)
   }
   tool.define("double", input, codec.int())
 }

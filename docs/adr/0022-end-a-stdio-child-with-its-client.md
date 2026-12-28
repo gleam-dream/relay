@@ -1,6 +1,6 @@
 # End a stdio child with its client
 
-<a id="adr-0021"></a>
+<a id="adr-0022"></a>
 
 ## Decision
 

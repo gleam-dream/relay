@@ -359,7 +359,7 @@ pub fn insufficient_scope_challenge_names_only_required_scopes_test() {
 // --- the protected HTTP endpoint ----------------------------------------------
 
 fn no_input() -> codec.Codec(Nil) {
-  codec.success(Nil)
+  codec.record(fn() { codec.build(fn(_) { Nil }) })
 }
 
 fn principal_tool(name: String) -> tool.Tool(String) {

@@ -96,13 +96,12 @@ import gleam/result
 import gleam/set
 import gleam/string
 import gleam/time/duration.{type Duration}
-import json/blueprint/number
-import json/blueprint/value
 import mist
 import relay/authorization.{
   type Grant, type Protection, type Verifier, VerificationFailed,
 }
 import relay/internal/carrier
+import relay/internal/core
 import relay/internal/emit
 import relay/internal/frame as inbound
 import relay/internal/header_value
@@ -2217,9 +2216,6 @@ fn valid_route_headers(
   method_matches && name_matches && version_matches
 }
 
-// Every property that declares `x-mcp-header`, at any depth of `properties`,
-// must arrive in the matching `Mcp-Param-<suffix>` header with the value it
-// has in the arguments. An absent or null value takes no header.
 fn valid_parameter_headers(
   request: Request(BitArray),
   srv: Server(context),
@@ -2227,47 +2223,16 @@ fn valid_parameter_headers(
 ) -> Bool {
   case route.method, route.name, route.arguments {
     "tools/call", Some(name), Some(arguments) ->
-      case
-        list.find(server.tools(srv), fn(declaration) {
-          declaration.name == name
-        })
-      {
+      case core.find_tool(srv.tools, name) {
         Error(Nil) -> True
-        Ok(declaration) ->
-          parameter_header.annotated(declaration.input_schema, Some(arguments))
-          |> list.all(fn(parameter) {
-            parameter_header.is_named(parameter)
-            && parameter_header_matches(request, parameter)
-          })
+        Ok(tool) ->
+          parameter_header.matches(
+            tool.info.input_schema,
+            arguments,
+            request.get_header(request, _),
+          )
       }
     _, _, _ -> True
-  }
-}
-
-fn parameter_header_matches(
-  request: Request(BitArray),
-  parameter: parameter_header.Parameter,
-) -> Bool {
-  case parameter.argument, request.get_header(request, parameter.header) {
-    None, Error(Nil) | Some(value.Null), Error(Nil) -> True
-    Some(argument), Ok(raw) ->
-      header_value.decode(string.trim(raw))
-      |> result.map(carries(_, argument))
-      |> result.unwrap(False)
-    _, _ -> False
-  }
-}
-
-// Whether a decoded header value stands for this argument. Numbers are
-// compared by value, so `42.0` carries `42`.
-fn carries(header: String, argument: value.Value) -> Bool {
-  case argument {
-    value.String(text) -> header == text
-    value.Bool(True) -> header == "true"
-    value.Bool(False) -> header == "false"
-    value.Number(expected) ->
-      number.parse(header, number.default_limits()) == Ok(expected)
-    value.Null | value.Array(_) | value.Object(_) -> False
   }
 }
 

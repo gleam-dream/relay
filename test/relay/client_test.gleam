@@ -27,6 +27,7 @@ import relay/resources
 import relay/server
 import relay/subscriptions
 import relay/telemetry
+import relay/test_codec
 import relay/testing
 import relay/tool
 import sinal
@@ -49,8 +50,9 @@ fn monotonic_ms() -> Int
 // --- fixtures ----------------------------------------------------------------
 
 fn property(name: String, inner: Codec(a)) -> Codec(a) {
+  use <- codec.record
   use value <- codec.field(name, inner, get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn named_input() -> Codec(String) {
@@ -86,11 +88,12 @@ fn slow_definition() -> tool.Definition(String, String) {
 }
 
 fn fail_error_codec() -> Codec(#(String, String)) {
+  use <- codec.record
   use code <- codec.field("code", codec.string(), get: fn(error) { error.0 })
   use message <- codec.field("message", codec.string(), get: fn(error) {
     error.1
   })
-  codec.success(#(code, message))
+  codec.build(fn(row) { #(code(row), message(row)) })
 }
 
 fn rich_annotations() -> content.Annotations {
@@ -343,6 +346,39 @@ pub fn error_classification_test() {
       idempotent: True,
     )
 
+  // The client has ended, so no evidence and no promise makes a retry succeed.
+  list.each([client.NotSent, client.MaybeSent, client.Completed], fn(sent) {
+    let passed = testing.error(client.DeadlinePassed(sent))
+    let closed = testing.error(client.ClientClosed(sent))
+    assert client.kind(passed) == client.Timeout
+    assert client.kind(closed) == client.Unreachable
+    assert client.evidence(passed) == sent
+    assert client.evidence(closed) == sent
+    list.each(
+      [passed, closed, testing.error(client.Cancelled(sent))],
+      fn(error) {
+        assert !client.is_retryable(error, idempotent: True)
+        assert !client.is_retryable(error, idempotent: False)
+      },
+    )
+  })
+  assert client.is_retryable(
+    testing.error(client.TimedOut(client.NotSent)),
+    idempotent: False,
+  )
+  assert client.is_retryable(
+    testing.error(client.ConnectionClosed(client.NotSent)),
+    idempotent: False,
+  )
+  assert !client.is_retryable(
+    testing.error(client.ConnectionClosed(client.Completed)),
+    idempotent: True,
+  )
+
+  assert client.name(testing.error(client.DeadlinePassed(client.NotSent)))
+    == "deadline_passed.not_sent"
+  assert client.name(testing.error(client.ClientClosed(client.Completed)))
+    == "client_closed.completed"
   let assert "timed_out.maybe_sent" =
     client.name(testing.error(client.TimedOut(client.MaybeSent)))
   let assert "connection_closed.not_sent" =
@@ -479,7 +515,7 @@ pub fn http_deadline_ends_the_call_and_cancels_the_handler_test() {
   let #(handler, url) = start_http(local_server(observed))
   let peer = connect_url(url)
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(_)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     peer
     |> client.with_deadline(deadline.after(duration.milliseconds(300)))
     |> client.call(slow_definition(), "late")
@@ -540,7 +576,7 @@ pub fn http_close_cancels_in_flight_calls_without_draining_test() {
   http.stop(handler)
   let assert True = closed_in < 1000
   let assert Ok(Error(error)) = outcome
-  let assert client.Cancelled(client.MaybeSent) = client.reason(error)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(error)
   let assert Ok("cancelled") = cancelled
 }
 
@@ -558,16 +594,16 @@ pub fn in_process_close_cancels_in_flight_calls_at_once_test() {
   let closed_in = monotonic_ms() - closing
   let assert True = closed_in < 500
   let assert Ok(Error(error)) = process.receive(done, 1000)
-  let assert client.Cancelled(client.MaybeSent) = client.reason(error)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(error)
   let assert Ok("cancelled") = process.receive(observed, 2000)
 }
 
-pub fn in_process_call_after_close_is_a_closed_connection_test() {
+pub fn in_process_call_after_close_is_a_closed_client_test() {
   let peer = testing.connect(local_server(process.new_subject()), Nil)
   client.close(peer)
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.call(peer, echo_definition(), "Ada") |> reason_support.of
-  let assert Error(client.ConnectionClosed(client.NotSent)) =
+  let assert Error(client.ClientClosed(client.NotSent)) =
     client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
 }
 
@@ -598,7 +634,7 @@ pub fn in_process_call_may_outlast_the_default_runtime_limit_test_() {
 pub fn in_process_deadline_and_cancellation_cancel_the_handler_test() {
   let observed = process.new_subject()
   let peer = testing.connect(local_server(observed), Nil)
-  let assert Error(client.TimedOut(_)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     peer
     |> client.with_deadline(deadline.after(duration.milliseconds(200)))
     |> client.call(slow_definition(), "late")
@@ -631,7 +667,7 @@ pub fn in_process_work_that_already_ended_starts_no_handler_test() {
   let peer = testing.connect(server.new([recording]), Nil)
   let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.call(expired, echo_definition(), "expired") |> reason_support.of
   use token <- cancellation.with_token
   cancellation.cancel(token)
@@ -653,9 +689,9 @@ pub fn http_work_that_already_ended_is_not_sent_test() {
   let wanted = [subscriptions.ToolsListChanged]
   let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.call(expired, echo_definition(), "expired") |> reason_support.of
-  let assert Error(client.TimedOut(client.NotSent)) =
+  let assert Error(client.DeadlinePassed(client.NotSent)) =
     client.listen(expired, wanted) |> reason_support.of
   use token <- cancellation.with_token
   cancellation.cancel(token)
@@ -678,16 +714,24 @@ pub fn in_process_overload_is_too_many_pending_calls_test() {
   client.close(peer)
 }
 
-// The access policy runs in the server. While it is busy the client still ends
-// a read, a call and a listen on time.
+// The access policy runs in the server. While it holds the server, the client
+// still ends a read and a call on time. The order of events shows it, not a
+// clock: the policy holds until the gate opens, which happens only after both
+// ended. A client that waits for the server gets on only once the policy gave
+// up, soon enough for the 5 s that gleeunit allows.
 pub fn in_process_slow_access_policy_holds_nobody_else_test() {
+  let gate = process.spawn(process.sleep_forever)
   let entered = process.new_subject()
+  let gave_up = process.new_subject()
   let slow =
     server.new([echo_definition() |> tool.handle(Ok)])
     |> server.with_tool_access(
       visible: fn(_, _) {
         process.send(entered, Nil)
-        process.sleep(1500)
+        case exits_within(gate, 4000) {
+          True -> Nil
+          False -> process.send(gave_up, Nil)
+        }
         True
       },
       callable: fn(_, _) { True },
@@ -701,17 +745,27 @@ pub fn in_process_slow_access_policy_holds_nobody_else_test() {
       |> result.is_ok
       |> process.send(slow_call, _)
     })
-  let assert Ok(Nil) = process.receive(entered, 1000)
-  let started = monotonic_ms()
+  let assert Ok(Nil) = process.receive(entered, 4000)
   let assert Ok(None) =
     client.next_notification(stream, duration.milliseconds(100))
-  let short =
-    client.with_deadline(peer, deadline.after(duration.milliseconds(200)))
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let short = client.with_deadline(peer, deadline.after(duration.seconds(1)))
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.call(short, echo_definition(), "late") |> reason_support.of
-  assert monotonic_ms() - started < 1000
+  assert process.receive(gave_up, 0) == Error(Nil)
+  process.unlink(gate)
+  process.kill(gate)
   let assert Ok(True) = process.receive(slow_call, 5000)
   client.close(peer)
+}
+
+fn exits_within(pid: process.Pid, milliseconds: Int) -> Bool {
+  let monitor = process.monitor(pid)
+  let exited =
+    process.new_selector()
+    |> process.select_specific_monitor(monitor, fn(_) { Nil })
+    |> process.selector_receive(milliseconds)
+  process.demonitor_process(monitor)
+  result.is_ok(exited)
 }
 
 // A view may allow more time than the client's timeout; the shorter one wins
@@ -793,7 +847,7 @@ pub fn in_process_calls_leave_nothing_in_the_callers_mailbox_test() {
   |> list.each(fn(_) {
     let assert Ok(_) = client.call(peer, echo_definition(), "Ada")
   })
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.with_deadline(peer, deadline.after(duration.milliseconds(100)))
     |> client.call(slow_definition(), "late")
     |> reason_support.of
@@ -820,7 +874,7 @@ pub fn in_process_listen_ends_at_its_view_deadline_test() {
     client.with_deadline(peer, deadline.after(duration.milliseconds(300)))
     |> client.listen([subscriptions.ToolsListChanged])
   let started = monotonic_ms()
-  let assert Error(client.TimedOut(client.MaybeSent)) =
+  let assert Error(client.DeadlinePassed(client.MaybeSent)) =
     client.next_notification(subscription, duration.seconds(3))
     |> reason_support.of
   let assert True = monotonic_ms() - started < 1500
@@ -844,7 +898,7 @@ pub fn stdio_cancellation_reaches_the_child_test() {
   // The child received notifications/cancelled: its handler saw the
   // cancellation and recorded it.
   let was_cancelled =
-    tool.define("was_cancelled", codec.success(Nil), codec.bool())
+    tool.define("was_cancelled", test_codec.no_input(), codec.bool())
   let assert Ok(client.Succeeded(True, _)) =
     wait_until_cancelled(peer, was_cancelled, 20)
   client.close(peer)
@@ -866,12 +920,12 @@ fn wait_until_cancelled(
 
 pub fn correlation_reaches_the_handler_and_client_telemetry_test() {
   let whoami =
-    tool.define("whoami", codec.success(Nil), codec.string())
+    tool.define("whoami", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       Ok(tool.complete(correlation.to_string(tool.correlation(call))))
     })
   let ask =
-    tool.define("ask", codec.success(Nil), codec.string())
+    tool.define("ask", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(_call, _) {
       Ok(
         tool.request_input(
@@ -912,7 +966,7 @@ pub fn correlation_reaches_the_handler_and_client_telemetry_test() {
     })
 
   let whoami_definition =
-    tool.define("whoami", codec.success(Nil), codec.string())
+    tool.define("whoami", test_codec.no_input(), codec.string())
   let assert Ok(client.Succeeded(seen, _)) =
     client.call(tagged, whoami_definition, Nil)
   let assert True = seen == correlation.to_string(tag)
@@ -926,7 +980,7 @@ pub fn correlation_reaches_the_handler_and_client_telemetry_test() {
   let assert Ok(client.InputRequired(_, _)) =
     client.call(
       tagged,
-      tool.define("ask", codec.success(Nil), codec.string()),
+      tool.define("ask", test_codec.no_input(), codec.string()),
       Nil,
     )
   let assert Error(client.RpcError(..)) =
@@ -1505,14 +1559,16 @@ fn input_peer(methods: List(tool.InputMethod)) -> client.Client {
 
 pub fn input_required_accepts_state_only_and_rejects_empty_result_test() {
   let peer = input_peer([])
-  let state_only = tool.define("state-only", codec.success(Nil), codec.string())
+  let state_only =
+    tool.define("state-only", test_codec.no_input(), codec.string())
   let assert Ok(client.InputRequired(continuation, requests)) =
     client.call(peer, state_only, Nil)
   let assert True = dict.is_empty(requests)
   let assert Ok(client.Succeeded("resumed", [])) =
     client.resume(continuation, dict.new())
 
-  let empty = tool.define("empty-requests", codec.success(Nil), codec.string())
+  let empty =
+    tool.define("empty-requests", test_codec.no_input(), codec.string())
   let assert Ok(client.InputRequired(empty_continuation, empty_requests)) =
     client.call(peer, empty, Nil)
   let assert True = dict.is_empty(empty_requests)
@@ -1520,7 +1576,7 @@ pub fn input_required_accepts_state_only_and_rejects_empty_result_test() {
     client.resume(empty_continuation, dict.new())
 
   // An input_required result needs inputRequests or requestState.
-  let invalid = tool.define("invalid", codec.success(Nil), codec.string())
+  let invalid = tool.define("invalid", test_codec.no_input(), codec.string())
   let assert Error(client.MalformedResponse(_)) =
     client.call(peer, invalid, Nil) |> reason_support.of
   client.close(peer)
@@ -1528,7 +1584,7 @@ pub fn input_required_accepts_state_only_and_rejects_empty_result_test() {
 
 pub fn content_only_continuation_test() {
   let peer = input_peer([tool.Roots])
-  let definition = tool.define_content("content-only", codec.success(Nil))
+  let definition = tool.define_content("content-only", test_codec.no_input())
   let assert Ok(client.InputRequired(continuation, requests)) =
     client.call(peer, definition, Nil)
   let assert Ok(tool.InputRequest(tool.Roots, value.Object([]))) =
@@ -1545,7 +1601,7 @@ pub fn content_only_continuation_test() {
 
 pub fn unadvertised_input_method_is_unsupported_test() {
   let peer = input_peer([tool.Elicitation])
-  let definition = tool.define_content("content-only", codec.success(Nil))
+  let definition = tool.define_content("content-only", test_codec.no_input())
   let assert Error(client.UnsupportedInputRequest("roots/list")) =
     client.call(peer, definition, Nil) |> reason_support.of
   client.close(peer)
@@ -2259,11 +2315,11 @@ pub fn stdio_client_handles_child_exit_and_repeated_close_test() {
   client.close(peer)
 }
 
-pub fn stdio_child_exit_mid_call_is_connection_closed_test() {
+pub fn stdio_child_exit_mid_call_ends_the_client_test() {
   let assert Ok(peer) =
     client.stdio("/bin/sh", ["-c", "IFS= read -r request; exit 0"])
     |> client.connect
-  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+  let assert Error(client.ClientClosed(client.MaybeSent)) =
     client.discover(peer) |> reason_support.of
   client.close(peer)
 }
@@ -2333,9 +2389,9 @@ pub fn stdio_client_concurrent_close_is_safe_test() {
   let assert Ok(Nil) = process.receive(finished, within: 3000)
 }
 
-pub fn stdio_tool_call_close_is_typed_cancellation_test() {
+pub fn stdio_tool_call_close_is_a_closed_client_test() {
   let peer = input_peer([])
-  let definition = tool.define("slow", codec.success(Nil), codec.string())
+  let definition = tool.define("slow", test_codec.no_input(), codec.string())
   let done = process.new_subject()
   let _ =
     process.spawn(fn() {
@@ -2344,7 +2400,7 @@ pub fn stdio_tool_call_close_is_typed_cancellation_test() {
   process.sleep(100)
   client.close(peer)
   let assert Ok(Error(error)) = process.receive(done, within: 3000)
-  let assert client.Cancelled(client.MaybeSent) = client.reason(error)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(error)
 }
 
 // --- relay/testing -----------------------------------------------------------
@@ -2477,7 +2533,7 @@ pub fn refused_call_exposes_the_correlation_the_server_logged_test() {
 pub fn rpc_error_exposes_the_call_correlation_test() {
   let observed_by_server = process.new_subject()
   let probe =
-    tool.define("probe", codec.success(Nil), codec.string())
+    tool.define("probe", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       process.send(observed_by_server, tool.correlation(call))
       Ok(tool.complete("ok"))
@@ -2503,7 +2559,7 @@ pub fn rpc_error_exposes_the_call_correlation_test() {
 
   // A call the server accepts reaches the handler under the same value.
   let probe_definition =
-    tool.define("probe", codec.success(Nil), codec.string())
+    tool.define("probe", test_codec.no_input(), codec.string())
   let assert Ok(client.Succeeded("ok", _)) =
     client.call(client.with_correlation(peer, tag), probe_definition, Nil)
   let assert Ok(seen) = process.receive(observed_by_server, 1000)
@@ -2544,7 +2600,7 @@ pub fn transport_failures_expose_the_call_correlation_test() {
   let #(outcome, sent) =
     with_call_events("stdio-exit", fn() { client.discover(exiting) })
   let assert Error(closed) = outcome
-  let assert client.ConnectionClosed(client.MaybeSent) = client.reason(closed)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(closed)
   let assert [call] = sent
   let assert True = client.error_correlation(closed) == call
   client.close(exiting)
@@ -2581,7 +2637,7 @@ pub fn transport_failures_expose_the_call_correlation_test() {
   process.sleep(200)
   client.close(peer)
   let assert Ok(Error(cancelled)) = process.receive(done, 1000)
-  let assert client.Cancelled(client.MaybeSent) = client.reason(cancelled)
+  let assert client.ClientClosed(client.MaybeSent) = client.reason(cancelled)
   let assert True = client.error_correlation(cancelled) == tag
 }
 
@@ -2597,7 +2653,7 @@ pub fn timeout_and_cancellation_expose_the_call_correlation_test() {
     |> client.with_correlation(tag)
     |> client.with_deadline(deadline.after(duration.milliseconds(200)))
     |> client.call(slow_definition(), "late")
-  let assert client.TimedOut(_) = client.reason(late)
+  let assert client.DeadlinePassed(_) = client.reason(late)
   let assert True = client.error_correlation(late) == tag
   let assert Ok("cancelled") = process.receive(observed, 2000)
 
@@ -2633,7 +2689,7 @@ pub fn timeout_and_cancellation_expose_the_call_correlation_test() {
     |> client.with_correlation(tag)
     |> client.with_deadline(deadline.after(duration.milliseconds(200)))
     |> client.call(slow_definition(), "late")
-  let assert client.TimedOut(_) = client.reason(local_late)
+  let assert client.DeadlinePassed(_) = client.reason(local_late)
   let assert True = client.error_correlation(local_late) == tag
   let outcome = {
     use token <- cancellation.with_token

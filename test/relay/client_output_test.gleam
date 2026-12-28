@@ -9,6 +9,7 @@ import relay/client
 import relay/client/output
 import relay/content
 import relay/server
+import relay/test_codec
 import relay/testing
 import relay/tool
 
@@ -48,7 +49,7 @@ pub fn discovered_projection_uses_presence_without_guessing_from_schema_test() {
 }
 
 pub fn metadata_keeps_the_normal_structured_text_mirror_test() {
-  let definition = tool.define("answer", codec.success(Nil), codec.int())
+  let definition = tool.define("answer", test_codec.no_input(), codec.int())
   let served =
     tool.handle_call(definition, fn(_, _) {
       Ok(tool.complete_with_meta(42, [#("app/id", value.String("r1"))]))
@@ -63,7 +64,7 @@ pub fn metadata_keeps_the_normal_structured_text_mirror_test() {
 }
 
 pub fn metadata_is_also_attached_to_content_only_replies_test() {
-  let definition = tool.define_content("answer", codec.success(Nil))
+  let definition = tool.define_content("answer", test_codec.no_input())
   let served =
     tool.handle_call(definition, fn(_, _) {
       Ok(
@@ -120,7 +121,7 @@ pub fn discovered_projection_retains_refusal_and_transport_evidence_test() {
   output.require_discovered(Error(lost))
   |> should.equal(Error(output.CallFailed(lost)))
   let declaration =
-    tool.declaration(tool.define_content("lookup", codec.success(Nil)))
+    tool.declaration(tool.define_content("lookup", test_codec.no_input()))
   let peer = discovery_peer("null", 2)
   client.call_discovered(peer, declaration, value.Object([]))
   |> output.require_discovered
@@ -132,7 +133,7 @@ fn presence_cases(
   check: fn(tool.Declaration, String, Option(value.Value), value.Value) -> Nil,
 ) -> Nil {
   let declaration =
-    tool.declaration(tool.define("lookup", codec.success(Nil), codec.value()))
+    tool.declaration(tool.define("lookup", test_codec.no_input(), codec.value()))
   list.each(
     [declaration, tool.Declaration(..declaration, output_schema: None)],
     fn(declaration) {

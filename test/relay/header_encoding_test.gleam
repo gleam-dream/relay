@@ -4,14 +4,16 @@
 //// sends the ones a tool's schema asks for.
 
 import gleam/bit_array
+import gleam/bytes_tree
 import gleam/dict
+import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{type Option, None, Some}
+import gleam/option.{None, Some}
 import gleam/string
 import json/blueprint/codec
 import json/blueprint/number
@@ -22,8 +24,11 @@ import relay/content
 import relay/http
 import relay/resources
 import relay/server
+import relay/telemetry
+import relay/test_codec
 import relay/testing
 import relay/tool
+import sinal
 
 const spaced = "file:///notes/a%20b.md"
 
@@ -173,11 +178,12 @@ fn object_schema(properties: List(#(String, value.Value))) -> value.Value {
 fn any_arguments() -> codec.Codec(Nil) {
   let any = codec.value()
   let none = fn(_) { None }
+  use <- codec.record
   use _ <- codec.optional_field("region", any, get: none)
   use _ <- codec.optional_field("count", any, get: none)
   use _ <- codec.optional_field("dry", any, get: none)
   use _ <- codec.optional_field("target", any, get: none)
-  codec.success(Nil)
+  codec.build(fn(_) { Nil })
 }
 
 // Calls a tool whose schema annotates `region`, `count`, `dry` and the nested
@@ -302,8 +308,7 @@ fn raw_object() -> codec.Codec(value.Value) {
   codec.custom(
     encode: Ok,
     decode: Ok,
-    schema: option.from_result(codec.schema(codec.success(Nil))),
-    placeholder: value.Object([]),
+    schema: option.from_result(codec.schema(test_codec.no_input())),
   )
 }
 
@@ -651,13 +656,22 @@ fn tool_with(
   |> tool.with_input_schema(entry.1)
 }
 
+// A declaration as another server may publish it: nobody checked its schema.
 fn declaration_of(entry: #(String, value.Value)) -> tool.Declaration {
-  tool.declaration(tool_with(entry))
+  let plain = tool.define(entry.0, raw_object(), codec.string())
+  tool.Declaration(..tool.declaration(plain), input_schema: entry.1)
 }
 
-fn mixed_server() -> server.Server(Nil) {
+fn all_schemas() -> List(#(String, value.Value)) {
   list.append(invalid_schemas(), valid_schemas())
-  |> list.map(fn(entry) { tool_with(entry) |> tool.handle(fn(_) { Ok("ran") }) })
+}
+
+fn unmarked_server() -> server.Server(Nil) {
+  all_schemas()
+  |> list.map(fn(entry) {
+    tool.define(entry.0, raw_object(), codec.string())
+    |> tool.handle(fn(_) { Ok("ran") })
+  })
   |> server.new
 }
 
@@ -670,13 +684,19 @@ fn listed(peer: client.Client) -> List(String) {
   list.map(tools, fn(found) { found.name }) |> list.sort(string.compare)
 }
 
+// A server that is not Relay's: it lists every schema above as it is and runs
+// each tool without looking at a header.
 fn over_http(use_peer: fn(client.Client) -> Nil) -> Nil {
-  let assert Ok(relay) = http.handler(http.new(mixed_server()))
+  let assert Ok(relay) = http.handler(http.new(unmarked_server()))
   let ports = process.new_subject()
   let assert Ok(_) =
     mist.new(fn(incoming: Request(mist.Connection)) {
       let assert Ok(buffered) = mist.read_body(incoming, 1_000_000)
-      http.handle(relay, buffered) |> response.map(mist.Bytes)
+      case request.get_header(buffered, "mcp-method") {
+        Ok("tools/list") -> foreign_listing(buffered.body)
+        _ -> http.handle(relay, buffered)
+      }
+      |> response.map(mist.Bytes)
     })
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
@@ -687,10 +707,47 @@ fn over_http(use_peer: fn(client.Client) -> Nil) -> Nil {
   let assert Ok(port) = process.receive(ports, 2000)
   let assert Ok(config) =
     client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(peer) =
+    config |> client.with_label("foreign-http") |> client.connect
   use_peer(peer)
   client.close(peer)
   http.stop(relay)
+}
+
+fn foreign_listing(body: BitArray) -> Response(bytes_tree.BytesTree) {
+  let assert Ok(id) = json.parse_bits(body, decode.at(["id"], decode.string))
+  let tools =
+    list.map(all_schemas(), fn(entry) {
+      "{\"name\":\""
+      <> entry.0
+      <> "\",\"inputSchema\":"
+      <> value.to_string(entry.1)
+      <> "}"
+    })
+  let answer =
+    "{\"jsonrpc\":\"2.0\",\"id\":\""
+    <> id
+    <> "\",\"result\":{\"resultType\":\"complete\",\"ttlMs\":0,"
+    <> "\"cacheScope\":\"private\",\"tools\":["
+    <> string.join(tools, ",")
+    <> "]}}"
+  response.new(200)
+  |> response.set_header("content-type", "application/json")
+  |> response.set_body(bytes_tree.from_string(answer))
+}
+
+@external(erlang, "relay_ffi", "rescue_run")
+fn rescue(f: fn() -> a) -> Result(a, String)
+
+pub fn a_definition_refuses_an_annotation_that_mcp_does_not_allow_test() {
+  list.each(invalid_schemas(), fn(entry) {
+    let assert Error(_) = rescue(fn() { tool_with(entry) }) as entry.0
+    Nil
+  })
+  list.each(valid_schemas(), fn(entry) {
+    let definition = tool_with(entry)
+    assert tool.declaration(definition).input_schema == entry.1 as entry.0
+  })
 }
 
 pub fn http_listing_hides_only_tools_with_invalid_annotations_test() {
@@ -702,6 +759,51 @@ pub fn http_listing_hides_only_tools_with_invalid_annotations_test() {
     == list.length(valid_schemas()) + list.length(invalid_schemas())
 }
 
+// What the clients with this label report as hidden while `run` runs. An event
+// is emitted in the process that lists, so all have arrived when `run` ends.
+fn hidden_during(
+  label: String,
+  run: fn() -> a,
+) -> List(telemetry.ClientToolHiddenMeta) {
+  let events = process.new_subject()
+  let attachment =
+    sinal.observe(telemetry.client_tool_hidden_event(), fn(_, meta) {
+      case meta.client == Some(label) {
+        True -> process.send(events, meta)
+        False -> Nil
+      }
+    })
+  let _ = run()
+  let assert Ok(Nil) = sinal.detach(attachment)
+  received(events, [])
+}
+
+fn received(events: Subject(a), earlier: List(a)) -> List(a) {
+  case process.receive(events, 0) {
+    Ok(event) -> received(events, [event, ..earlier])
+    Error(Nil) -> list.reverse(earlier)
+  }
+}
+
+pub fn each_http_listing_reports_every_tool_it_hides_test() {
+  use peer <- over_http
+  let list_once = fn() {
+    let hidden = hidden_during("foreign-http", fn() { client.list_tools(peer) })
+    assert list.sort(list.map(hidden, fn(meta) { meta.tool }), string.compare)
+      == names(invalid_schemas())
+    let assert Ok(found) = list.find(hidden, fn(meta) { meta.tool == "number" })
+    assert found.detail
+      == "the tool's input schema has an x-mcp-header annotation on a property that is not a string, integer or boolean"
+  }
+  list_once()
+  list_once()
+  // The raw listing hides nothing, so it reports nothing.
+  assert hidden_during("foreign-http", fn() {
+      client.list_raw(peer, "tools/list", "tools")
+    })
+    == []
+}
+
 pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
   use peer <- over_http
   let nothing = value.Object([])
@@ -711,9 +813,6 @@ pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
       as entry.0
   })
   list.each(invalid_schemas(), fn(entry) {
-    let assert Error(typed) = client.call(peer, tool_with(entry), nothing)
-      as entry.0
-    let assert client.InvalidArguments(_) = client.reason(typed) as entry.0
     let assert Error(discovered) =
       client.call_discovered(peer, declaration_of(entry), nothing)
       as entry.0
@@ -722,10 +821,10 @@ pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
 }
 
 pub fn a_refused_tool_is_never_sent_test() {
-  let schema = one(annotated("number", "Ratio"))
-  use peer, seen <- with_mirroring_peer(schema, unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  let refused = declaration_of(#("mirrored", one(annotated("number", "Ratio"))))
   let assert Error(error) =
-    client.call(peer, mirrored_definition(schema), value.Object([]))
+    client.call_discovered(peer, refused, value.Object([]))
   let assert client.InvalidArguments(_) = client.reason(error)
   assert process.receive(seen, 100) == Error(Nil)
 }
@@ -746,10 +845,14 @@ pub fn client_refuses_a_value_that_has_no_header_form_test() {
 }
 
 pub fn in_process_client_ignores_annotations_test() {
-  let peer = testing.connect(mixed_server(), Nil)
-  assert listed(peer) == names(list.append(invalid_schemas(), valid_schemas()))
+  let peer = testing.connect(unmarked_server(), Nil)
   list.each(invalid_schemas(), fn(entry) {
-    assert ran(client.call(peer, tool_with(entry), value.Object([]))) as entry.0
+    assert ran(client.call_discovered(
+      peer,
+      declaration_of(entry),
+      value.Object([]),
+    ))
+      as entry.0
   })
   client.close(peer)
 }
@@ -770,172 +873,12 @@ for line in sys.stdin:
 
 pub fn stdio_client_ignores_annotations_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["-c", stdio_peer]) |> client.connect
+    client.stdio("python3", ["-c", stdio_peer])
+    |> client.with_label("foreign-stdio")
+    |> client.connect
   let assert Ok([found]) = client.list_tools(peer)
   assert found.name == "ratio"
+  assert hidden_during("foreign-stdio", fn() { client.list_tools(peer) }) == []
   assert ran(client.call_discovered(peer, found, value.Object([])))
   client.close(peer)
-}
-
-// --- annotating a definition -------------------------------------------------
-
-type Order {
-  Order(region: String, count: Option(Int), dry: Option(Bool), tenant: String)
-}
-
-fn order_codec() -> codec.Codec(Order) {
-  use region <- codec.field("region", codec.string(), get: fn(o: Order) {
-    o.region
-  })
-  use count <- codec.optional_field("count", codec.int(), get: fn(o: Order) {
-    o.count
-  })
-  use dry <- codec.field("dry", codec.nullable(codec.bool()), get: fn(o: Order) {
-    o.dry
-  })
-  use tenant <- codec.field(
-    "target",
-    {
-      use tenant <- codec.field("tenant", codec.string(), get: fn(t) { t })
-      codec.success(tenant)
-    },
-    get: fn(o: Order) { o.tenant },
-  )
-  codec.success(Order(region:, count:, dry:, tenant:))
-}
-
-fn order() -> tool.Definition(Order, String) {
-  tool.define("order", order_codec(), codec.string())
-}
-
-fn annotated_order() -> tool.Definition(Order, String) {
-  order()
-  |> tool.with_parameter_header(at: ["region"], header: "Region")
-  |> tool.with_parameter_header(at: ["count"], header: "Count")
-  |> tool.with_parameter_header(at: ["dry"], header: "Dry-Run")
-  |> tool.with_parameter_header(at: ["target", "tenant"], header: "Tenant")
-}
-
-/// The annotated definition is all that a server and a client need: the
-/// headers go out, the endpoint checks them, and the codec still decodes.
-pub fn an_annotated_definition_works_over_http_test() {
-  let served =
-    tool.handle(annotated_order(), fn(order) { Ok(string.inspect(order)) })
-  let assert Ok(listener) = http.start(http.new(server.new([served])))
-  let assert Ok(config) =
-    client.http(
-      "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
-    )
-  let assert Ok(peer) = client.connect(config)
-  list.each(
-    [
-      Order("eu", Some(3), Some(True), "acme"),
-      Order("日本語", None, None, "acme"),
-    ],
-    fn(order) {
-      let assert Ok(client.Succeeded(found, _)) =
-        client.call(peer, annotated_order(), order)
-      assert found == string.inspect(order)
-    },
-  )
-  // A client whose definition lacks the annotations sends no headers.
-  let assert Error(refused) =
-    client.call(peer, order(), Order("eu", None, None, "acme"))
-  let assert client.RpcError(-32_020, _, _) = client.reason(refused)
-  client.close(peer)
-  http.stop(listener)
-}
-
-pub fn an_annotation_changes_only_its_property_test() {
-  let annotate = fn(definition, header) {
-    tool.with_parameter_header(definition, at: ["target", "tenant"], header:)
-  }
-  let published = fn(definition) {
-    value.to_string(tool.declaration(definition).input_schema)
-  }
-  let once = published(annotate(order(), "Tenant"))
-  assert string.replace(once, ",\"x-mcp-header\":\"Tenant\"", "")
-    == published(order())
-  assert once != published(order())
-  // Setting it again replaces the name.
-  assert order() |> annotate("Old") |> annotate("Tenant") |> published == once
-}
-
-@external(erlang, "relay_ffi", "rescue_run")
-fn rescue(f: fn() -> a) -> Result(a, String)
-
-pub fn an_annotation_that_mcp_does_not_allow_panics_test() {
-  let ratio =
-    tool.define(
-      "ratio",
-      {
-        use ratio <- codec.field("ratio", codec.float(), get: fn(r) { r })
-        codec.success(ratio)
-      },
-      codec.string(),
-    )
-  let assert Error(_) =
-    rescue(fn() {
-      tool.with_parameter_header(ratio, at: ["ratio"], header: "Ratio")
-    })
-  list.each(
-    [
-      #([], "Region"),
-      #(["missing"], "Region"),
-      #(["target", "missing"], "Region"),
-      #(["region", "deeper"], "Region"),
-      #(["target"], "Target"),
-      #(["region"], ""),
-      #(["region"], "My Region"),
-      // `count` already uses this name, whatever its case.
-      #(["region"], "COUNT"),
-    ],
-    fn(entry) {
-      let assert Error(_) =
-        rescue(fn() {
-          order()
-          |> tool.with_parameter_header(at: ["count"], header: "Count")
-          |> tool.with_parameter_header(at: entry.0, header: entry.1)
-        })
-        as string.inspect(entry)
-    },
-  )
-}
-
-/// The type behind a reference is unknown here, so a call could fail later.
-pub fn an_annotation_on_a_reference_panics_test() {
-  let reference = value.Object([#("$ref", value.String("#/$defs/region"))])
-  list.each(
-    [
-      reference,
-      value.Object([
-        #(
-          "anyOf",
-          value.Array([
-            reference,
-            value.Object([#("type", value.String("null"))]),
-          ]),
-        ),
-      ]),
-    ],
-    fn(region) {
-      let definition =
-        order()
-        |> tool.with_input_schema(
-          value.Object([
-            #("type", value.String("object")),
-            #("properties", value.Object([#("region", region)])),
-          ]),
-        )
-      let assert Error(_) =
-        rescue(fn() {
-          tool.with_parameter_header(
-            definition,
-            at: ["region"],
-            header: "Region",
-          )
-        })
-      Nil
-    },
-  )
 }

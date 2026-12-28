@@ -14,6 +14,8 @@
 //// | `[relay, http, rejected]` | the HTTP endpoint refused a request |
 //// | `[relay, authorization, decided]` | bearer admission granted or refused a request |
 //// | `[relay, client, call]` | a client request finished; measures `duration_ms` |
+//// | `[relay, client, output_rejected]` | a stdio child wrote something that is not MCP |
+//// | `[relay, client, tool_hidden]` | an HTTP client left a tool out of `list_tools` |
 ////
 //// Server events carry the method, the tool name when there is one, the
 //// request's `sinal/correlation`, and the `listener` label set with
@@ -23,13 +25,14 @@
 //// else the one the client sent (a Relay client sends its
 //// `relay/client.with_correlation`), else a fresh one. So every record's
 //// `correlation` field is a `Correlation`, written with
-//// `sinal/correlation.required_field()`; a client event carries the
-//// correlation of its call, which a view without one mints. Only
-//// `frame.rejected`, for a frame refused before admission, has no
-//// correlation field. Read
+//// `sinal/correlation.required_field()`; `client.call` carries the
+//// correlation of its call, which a view without one mints. Three events have
+//// no correlation field: `frame.rejected`, for a frame refused before
+//// admission, `client.output_rejected` and `client.tool_hidden`. Read
 //// metadata by label: a later release may add fields. Status and reason
-//// fields are enums, never prose. The one exception is the `detail` of
-//// `arguments_rejected`: the input codec's own description of the refusal,
+//// fields are enums, never prose. Prose is only in the fields named `detail`.
+//// The two client events write a fixed text of Relay's there. The `detail` of
+//// `arguments_rejected` is the input codec's own description of the refusal,
 //// which can include a message the application's codec wrote and the value
 //// it refused. The caller never receives that text; it exists only for the
 //// server's observers.
@@ -256,6 +259,13 @@ pub type ClientCallMeta {
 /// Relay's; it repeats nothing the child wrote.
 pub type ClientOutputRejectedMeta {
   ClientOutputRejectedMeta(detail: String, client: Option(String))
+}
+
+/// Metadata of `[relay, client, tool_hidden]`. `tool` is the name as the server
+/// sent it. `detail` is a fixed text of Relay's that says what is wrong with the
+/// tool; it repeats nothing the server wrote.
+pub type ClientToolHiddenMeta {
+  ClientToolHiddenMeta(tool: String, detail: String, client: Option(String))
 }
 
 // --- fields ------------------------------------------------------------------
@@ -680,4 +690,22 @@ pub fn client_output_rejected_event() -> Event(Nil, ClientOutputRejectedMeta) {
     fields.success(ClientOutputRejectedMeta(detail:, client:))
   }
   sinal.event(["relay", "client", "output_rejected"], fields.empty(), meta)
+}
+
+/// `[relay, client, tool_hidden]`: `relay/client.list_tools` left a tool out
+/// over HTTP, because MCP does not allow an `x-mcp-header` annotation in its
+/// input schema. Each listing emits one event for each tool it leaves out.
+pub fn client_tool_hidden_event() -> Event(Nil, ClientToolHiddenMeta) {
+  let meta = {
+    use tool <- fields.include(fields.string("tool"), get: fn(m) { m.tool })
+    use detail <- fields.include(fields.string("detail"), get: fn(m) {
+      m.detail
+    })
+    use client <- fields.include(
+      fields.optional(fields.string("client")),
+      get: fn(m) { m.client },
+    )
+    fields.success(ClientToolHiddenMeta(tool:, detail:, client:))
+  }
+  sinal.event(["relay", "client", "tool_hidden"], fields.empty(), meta)
 }

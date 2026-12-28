@@ -3,7 +3,7 @@
 %% runs (messages sent and closures handed to new processes).
 -module(relay_copy_ffi).
 -export([flat_bytes/1, crossings/1, heap_bytes/0, linked_heap_bytes/0,
-         shared_bytes/0, reductions/1]).
+         shared_bytes/0, reductions/1, connection_holding/1]).
 
 flat_bytes(Term) ->
     erts_debug:flat_size(Term) * erlang:system_info(wordsize).
@@ -15,6 +15,12 @@ reductions(Run) ->
     _ = Run(),
     {reductions, After} = process_info(self(), reductions),
     After - Before.
+
+%% A mist connection whose body has arrived in full. Nothing is read from its
+%% socket, which is one that nobody connected to.
+connection_holding(Body) ->
+    {ok, Socket} = gen_tcp:listen(0, [{ip, loopback}]),
+    {connection, {initial, Body}, Socket, tcp, unused}.
 
 %% The calling process's live heap after a collection: what it holds that
 %% was copied in, as opposed to shared literals.

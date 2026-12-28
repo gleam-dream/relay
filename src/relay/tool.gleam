@@ -7,8 +7,8 @@
 //// because tool definitions are written in source code; `try_define` and
 //// `try_define_content` return a typed `DefineError` for definitions built
 //// from runtime data. The `with_*` setters add a title, a description, the
-//// four behavior hints, icons, `_meta`, required client capabilities, the
-//// arguments mirrored in HTTP headers and an explicit input schema.
+//// four behavior hints, icons, `_meta`, required client capabilities and an
+//// explicit input schema.
 ////
 //// The same `Definition` serves the server and the client: bind a handler
 //// with `handle`, `handle_with_error_renderer` or `handle_call` and pass the
@@ -22,8 +22,9 @@
 ////
 //// pub fn greet() -> tool.Tool(Nil) {
 ////   let input = {
+////     use <- codec.record
 ////     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-////     codec.success(name)
+////     codec.build(name)
 ////   }
 ////   tool.define("greet", input, codec.string())
 ////   |> tool.with_description("Greets the user by name")
@@ -88,7 +89,7 @@ import json/blueprint/value.{type Value}
 import relay/content.{type ContentBlock, type Icon, type Meta}
 import relay/internal/core
 import relay/internal/jsonrpc
-import relay/internal/parameter_header
+import relay/internal/parameter_header.{type InputSchema}
 import relay/internal/schema
 import relay/internal/wire
 import sinal/correlation.{type Correlation}
@@ -235,14 +236,14 @@ fn or_panic(
 
 fn info(
   name: String,
-  input_schema: Value,
+  input_schema: InputSchema,
   output_schema: Option(Value),
 ) -> core.ToolInfo {
   core.ToolInfo(
     name: name,
     title: None,
     description: None,
-    input_schema: input_schema,
+    input_schema:,
     output_schema: output_schema,
     hints: core.Hints(None, None, None, None),
     icons: [],
@@ -280,12 +281,18 @@ fn valid_name_grapheme(grapheme: String) -> Bool {
 fn admit_input(
   name: String,
   input: Codec(input),
-) -> Result(Value, DefineError) {
+) -> Result(InputSchema, DefineError) {
   case schema.validate_input_schema(codec.schema(input)) {
     Error(schema.MissingSchema) -> Error(MissingInputSchema(name))
     Error(schema.SchemaMustBeObject(kind)) ->
       Error(InputSchemaNotObject(name, kind))
-    Ok(admitted) -> Ok(schema.materialize_schema(admitted))
+    Ok(admitted) -> {
+      // No codec writes an annotation, so there is none to refuse.
+      let assert Ok(read) =
+        parameter_header.read(schema.materialize_schema(admitted))
+        as "a codec wrote an x-mcp-header annotation"
+      Ok(read)
+    }
   }
 }
 
@@ -398,62 +405,28 @@ pub fn with_required_client_capabilities(
 
 /// Publishes this JSON Schema document as the input schema instead of the
 /// one derived from the input codec; the codec still decodes every call.
-/// Panics when the schema is not a JSON object.
+///
+/// Panics when the schema is not a JSON object, and when MCP does not allow
+/// one of its `x-mcp-header` annotations, whatever transport serves the tool.
+/// `client.list_tools` names the rules. It checks nothing else in the schema.
 pub fn with_input_schema(
   definition: Definition(input, output),
   input_schema: Value,
 ) -> Definition(input, output) {
-  case input_schema {
-    value.Object(_) -> {
-      use info <- update_info(definition)
-      core.ToolInfo(..info, input_schema: input_schema)
-    }
-    _ ->
-      panic as {
-        "relay/tool.with_input_schema: tool \""
-        <> definition.info.name
-        <> "\": the input schema must be a JSON object"
-      }
-  }
-}
-
-/// Mirrors one argument in the `Mcp-Param-<header>` HTTP header, so a proxy can
-/// route on it without reading the body. `at` names the input property from the
-/// root, as in `["region"]` or `["target", "tenant"]`. Relay's HTTP client sends
-/// the header and its HTTP endpoint checks it; the other transports ignore it.
-///
-/// A client whose copy of the definition lacks the header is refused, so change
-/// both sides together. Call it after `with_input_schema`, which replaces the
-/// whole schema.
-///
-/// Panics when MCP does not allow the header: there is no such property, it is
-/// not a string, integer or boolean, the name is not an HTTP header name, or
-/// another property uses that name. Panics too when the property takes its type
-/// from a `$ref`, which is not followed. An invalid annotation that the schema
-/// already holds is reported against this header.
-///
-/// ```gleam
-/// tool.define("query", input, output)
-/// |> tool.with_parameter_header(at: ["region"], header: "Region")
-/// ```
-pub fn with_parameter_header(
-  definition: Definition(input, output),
-  at path: List(String),
-  header header: String,
-) -> Definition(input, output) {
   use info <- update_info(definition)
-  case parameter_header.annotate(info.input_schema, path, header) {
+  let admitted = case input_schema {
+    value.Object(_) ->
+      parameter_header.read(input_schema)
+      |> result.map_error(fn(detail) {
+        "MCP allows no x-mcp-header annotation " <> detail
+      })
+    _ -> Error("the input schema must be a JSON object")
+  }
+  case admitted {
     Ok(input_schema) -> core.ToolInfo(..info, input_schema:)
     Error(detail) ->
       panic as {
-        "relay/tool.with_parameter_header: tool \""
-        <> info.name
-        <> "\": header \""
-        <> header
-        <> "\" at \""
-        <> string.join(path, ".")
-        <> "\": MCP allows no x-mcp-header annotation "
-        <> detail
+        "relay/tool.with_input_schema: tool \"" <> info.name <> "\": " <> detail
       }
   }
 }
@@ -529,7 +502,7 @@ fn declaration_of(info: core.ToolInfo) -> Declaration {
     name: info.name,
     title: info.title,
     description: info.description,
-    input_schema: info.input_schema,
+    input_schema: parameter_header.document(info.input_schema),
     output_schema: info.output_schema,
     annotations: ToolAnnotations(
       title: None,

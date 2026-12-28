@@ -19,8 +19,9 @@ import relay/tool
 fn monotonic_ms() -> Int
 
 fn text_input() -> Codec(String) {
+  use <- codec.record
   use value <- codec.field("text", codec.string(), get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn size_tool() -> tool.Tool(Nil) {

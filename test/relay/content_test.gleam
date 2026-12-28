@@ -13,6 +13,7 @@ import relay/content
 import relay/internal/wire
 import relay/reducer
 import relay/server
+import relay/test_codec
 import relay/testing
 import relay/tool
 
@@ -266,7 +267,7 @@ pub fn constructors_leave_optional_fields_empty_test() {
 
 pub fn rich_content_families_survive_server_wire_encoding_test() {
   let blocks = all_blocks()
-  let definition = tool.define("rich", codec.success(Nil), codec.string())
+  let definition = tool.define("rich", test_codec.no_input(), codec.string())
   let bound =
     tool.handle_call(definition, fn(_call, _input) {
       Ok(tool.complete_with_content("structured", blocks))

@@ -31,10 +31,11 @@ fn empty_server() -> server.Server(Nil) {
 }
 
 fn message_input() -> codec.Codec(String) {
+  use <- codec.record
   use message <- codec.field("message", codec.string(), get: fn(message) {
     message
   })
-  codec.success(message)
+  codec.build(message)
 }
 
 fn url(port: Int) -> String {

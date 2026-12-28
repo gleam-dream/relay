@@ -24,8 +24,9 @@ import sinal
 
 fn greet() -> tool.Definition(String, String) {
   let input = {
+    use <- codec.record
     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-    codec.success(name)
+    codec.build(name)
   }
   tool.define("greet", input, codec.string())
   |> tool.with_description("Greets the user by name")
@@ -36,8 +37,9 @@ fn greet() -> tool.Definition(String, String) {
 
 fn tool_doc_example() -> tool.Tool(Nil) {
   let input = {
+    use <- codec.record
     use name <- codec.field("name", codec.string(), get: fn(name) { name })
-    codec.success(name)
+    codec.build(name)
   }
   tool.define("greet", input, codec.string())
   |> tool.with_description("Greets the user by name")
@@ -47,8 +49,9 @@ fn tool_doc_example() -> tool.Tool(Nil) {
 
 fn server_doc_example() -> server.Server(Nil) {
   let say_input = {
+    use <- codec.record
     use text <- codec.field("text", codec.string(), get: fn(text) { text })
-    codec.success(text)
+    codec.build(text)
   }
   let say =
     tool.define("say", say_input, codec.string())
@@ -131,8 +134,9 @@ fn telemetry_doc_example() -> sinal.Attachment {
 
 fn testing_doc_example() {
   let input = {
+    use <- codec.record
     use text <- codec.field("text", codec.string(), get: fn(text) { text })
-    codec.success(text)
+    codec.build(text)
   }
   let say = tool.define("say", input, codec.string())
   let peer = testing.connect(server.new([tool.handle(say, Ok)]), Nil)

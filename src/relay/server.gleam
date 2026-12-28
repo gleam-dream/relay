@@ -21,8 +21,9 @@
 ////
 //// pub fn service() -> server.Server(Nil) {
 ////   let say_input = {
+////     use <- codec.record
 ////     use text <- codec.field("text", codec.string(), get: fn(text) { text })
-////     codec.success(text)
+////     codec.build(text)
 ////   }
 ////   let say =
 ////     tool.define("say", say_input, codec.string())

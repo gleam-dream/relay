@@ -7,10 +7,6 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Added
 
-- `tool.with_parameter_header(at: ["region"], header: "Region")` mirrors one
-  argument in an `Mcp-Param-*` header. Before, this took a whole input schema
-  written by hand.
-
 - `client.with_exit_grace(duration)` sets how long a stdio child may take to
   finish once its input has ended. The default is 10 seconds.
 
@@ -43,13 +39,71 @@ This file starts after Relay 0.5.1. For earlier versions, see the
     child that reads nothing. A request that times out there can now fail with
     `MaybeSent` where it said `NotSent`, for example one of 300 kB on Linux.
   - On Windows, and without `/bin/sh`, `cat` or `sleep`, nothing changes.
+
+## 0.6.0
+
+### Changed
+
+- **Relay requires JSON Blueprint 5.** An application that writes
+  its own codecs converts them: a record opens with `use <- codec.record` and
+  ends in `codec.build`, where it ended in `codec.success`. The input of a tool
+  without arguments was `codec.success(Nil)` and is now
+  `codec.record(fn() { codec.build(fn(_) { Nil }) })`. See JSON Blueprint's
+  [migration guide](https://github.com/gleam-dream/json_blueprint/blob/main/docs/MIGRATION.md#from-4x-to-50).
+  Relay's own functions and types, and what it sends, are the same.
+
+- **`client.Reason` has two new reasons, which say that the client itself has
+  ended.** `is_retryable` is `False` for both, so a loop that asks it stops.
+  Such a loop used to run without a pause, tens of thousands of times a second.
+  - `DeadlinePassed(evidence)`: the view's own `with_deadline` has passed. It
+    used to be `TimedOut`, which now means only a time limit of the
+    configuration. When both fall on the same moment, it is `DeadlinePassed`.
+  - `ClientClosed(evidence)`: the client was closed, or its stdio child, its
+    in-process runtime or its own connection pool is gone, or the process that
+    connected it crashed. Over HTTP, that process returning also closes the
+    client. It used to be `ConnectionClosed`, or `Cancelled` for a call or an
+    opening `listen` that `client.close` ended.
+
+  A match on `TimedOut`, `ConnectionClosed` or `Cancelled` for these cases still
+  compiles, and now falls to its `_` arm. The
+  [migration guide](docs/MIGRATION.md#a-client-that-has-ended-has-its-own-reasons)
+  shows what to change.
+
+- With your own HTTP Gun client (`client.with_http_client`), a call or a stream
+  that was open when that client stopped or restarted now fails with
+  `ConnectionClosed(MaybeSent)`. It used to be `Cancelled(MaybeSent)`, which is
+  never retryable, although the next call can succeed.
+
+- **`is_retryable` is `False` for `Refused`,** also for an idempotent call. The
+  HTTP client's own destination policy refused the host, or the signer of its
+  client certificate did not sign. It used to be `True`. A later attempt may
+  succeed when the host's name resolves to another address or the signer can be
+  reached again: match `Refused` to try again in that case.
+
+- **For readers of logs and stored records:** `client.name` returns the new
+  identifiers `deadline_passed.*` and `client_closed.*`, each with `not_sent`,
+  `maybe_sent` or `completed`. A filter on `timed_out.*`, `connection_closed.*`
+  or `cancelled.*` no longer finds these failures. `client.describe_error` has a
+  new text for each. `client.kind` stays `Timeout` for a passed deadline. For a
+  closed client it is `Unreachable`, also for a call that `client.close` ended,
+  which was a `Cancellation`.
+
+- **`tool.with_input_schema` now panics when the schema holds an `x-mcp-header`
+  annotation that MCP does not allow.** The message names the tool and the
+  reason. The error used to show only over HTTP: the client hid the tool, or the
+  call was refused. **A tool that you use only over stdio or in process stops
+  too, although it worked until now.** The next entry lists what is invalid. The
+  [migration guide](docs/MIGRATION.md#an-invalid-header-annotation-stops-the-definition)
+  shows what to change.
+
 - **Over HTTP, `list_tools` now hides tools with invalid `x-mcp-header`
-  annotations, so a tool may disappear after you upgrade.** Nothing reports
-  a hidden tool. `call` and `call_discovered` refuse it with
-  `InvalidArguments` before sending anything. MCP 2026-07-28 requires a client
-  to leave these tools out. To find one, compare `list_tools` with
-  `list_raw(client, "tools/list", "tools")`, then correct the annotation on
-  the server. An annotation is invalid when:
+  annotations, so a tool may disappear after you upgrade.** MCP 2026-07-28
+  requires a client to leave these tools out. `call_discovered` refuses such a
+  tool with `InvalidArguments` before sending anything. The new event
+  `telemetry.client_tool_hidden_event` reports each hidden tool of each listing,
+  with its name and the reason. `list_raw(client, "tools/list", "tools")` still
+  shows the tool. Correct the annotation on the server. An annotation is invalid
+  when:
   - its value is not a string, is empty, or is not an HTTP header name;
   - two properties use the same name, ignoring case;
   - its property states a type other than string, integer or boolean. A
@@ -61,17 +115,20 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   Stdio and in-process clients ignore these annotations, as before.
 
 - Over HTTP, an annotated argument that is not a string, boolean, integer or
-  null is refused with `InvalidArguments` before sending.
+  null is refused with `InvalidArguments` before sending. Such a call does not
+  emit `telemetry.client_call_event`, like other calls with invalid arguments.
 
 - An in-process call is cancelled when its caller exits, as on stdio. A listen
   stream is cancelled when the process that opened it exits, on stdio and in
   process.
 - `next_notification` on a stream of an exited stdio child fails with
-  `ConnectionClosed(Completed)` instead of returning `Ok(None)`. A stream that
-  the application closed reports the same; it used to say `NotSent`.
+  `ClientClosed(Completed)` instead of returning `Ok(None)`. A stream that
+  the application closed reports `ConnectionClosed(Completed)`; it used to say
+  `NotSent`.
 - **A stdio call that times out no longer closes the child.** Only that call
   ends, and the server is told. A child that hangs stays running, and
-  each call waits out its own timeout. The same holds for a listen that times out before its
+  each call waits out its own timeout. `client.close` closes the child's pipes
+  but does not kill it. The same holds for a listen that times out before its
   acknowledgement.
 - Each stdio or in-process listen stream keeps up to 256 unread notifications.
   One more ends that stream alone, with `MalformedResponse` after its reader
@@ -84,7 +141,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   then reports its end.
 - Output of a stdio child that is not MCP closes the connection at once, also
   while no call is running. A call in progress fails with `MalformedResponse`, as
-  before. Later calls fail with `ConnectionClosed(NotSent)`, and the new event
+  before. Later calls fail with `ClientClosed(NotSent)`, and the new event
   `telemetry.client_output_rejected_event` names the reason.
 - Listens that wait behind a stdio call count against `with_max_pending_calls`.
   One more fails with `TooManyPendingCalls`; before, only calls counted.
@@ -95,7 +152,7 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   to its end or closed, or its caller exits. Stdio does not limit how many such
   streams a client keeps.
 - A stdio call or listen that still waits for its turn at `client.close` fails
-  with `Cancelled(NotSent)`. It used to say `MaybeSent`.
+  with `ClientClosed(NotSent)`. It used to say `Cancelled(MaybeSent)`.
 - A stdio listen that waits for its acknowledgement no longer holds up calls.
 
 ### Fixed
@@ -126,8 +183,11 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   -(2^53 - 1) to 2^53 - 1 is refused with `InvalidArguments` before sending.
 
 - A stdio or in-process call after `close` fails at once with
-  `ConnectionClosed(NotSent)`. It used to wait for its timeout on stdio and to
+  `ClientClosed(NotSent)`. It used to wait for its timeout on stdio and to
   crash the caller in process.
+- When the process that connected an HTTP client returns without `client.close`,
+  the connection pool that Relay started now stops. It used to run until the
+  node stopped.
 - Over HTTP, a request above 1 MiB fails with `InvalidArguments` and `NotSent`.
   It used to fail with `ResponseTooLarge`, although nothing was sent. HTTP Gun
   sets this limit; raise it with a client of your own and
@@ -138,6 +198,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 - A call or listen whose view was already cancelled, or whose deadline had
   passed, starts nothing on any transport and reports `NotSent`. In process it
   used to start the handler.
+- A `listen` over HTTP whose response ends before its first event fails with
+  `ConnectionClosed(MaybeSent)`, as on stdio and in process. It used to say
+  `Completed`, although the server had confirmed nothing. `is_retryable` with
+  `idempotent: True` is now `True` for it.
 - An in-process call beyond 100 open calls and streams fails with
   `TooManyPendingCalls(100)`. It used to say `ConnectionClosed(NotSent)`.
 - Reading a stdio or in-process listen stream ends it when its view is cancelled

@@ -18,6 +18,7 @@ import relay/runtime
 import relay/server
 import relay/subscriptions
 import relay/telemetry
+import relay/test_codec
 import relay/tool
 import sinal
 import sinal/correlation
@@ -50,8 +51,9 @@ fn monotonic_ms() -> Int
 // --- servers -----------------------------------------------------------------
 
 fn property(name: String, inner: Codec(a)) -> Codec(a) {
+  use <- codec.record
   use value <- codec.field(name, inner, get: fn(value) { value })
-  codec.success(value)
+  codec.build(value)
 }
 
 fn greeting() -> Codec(String) {
@@ -86,7 +88,7 @@ fn slow_tool() -> tool.Tool(String) {
 /// A handler that runs until it is cancelled, so it holds its place at the
 /// exchange limit for as long as a test needs it.
 fn held_tool() -> tool.Tool(String) {
-  tool.define("held", codec.success(Nil), codec.success(Nil))
+  tool.define("held", test_codec.no_input(), test_codec.no_input())
   |> tool.handle_call(fn(call, _input) {
     process.selector_receive_forever(tool.cancelled(call))
     Ok(tool.complete(Nil))
@@ -114,7 +116,7 @@ fn ask_tool() -> tool.Tool(String) {
 }
 
 fn extra_tool() -> tool.Tool(String) {
-  tool.define("extra", codec.success(Nil), greeting())
+  tool.define("extra", test_codec.no_input(), greeting())
   |> tool.handle(fn(_input: Nil) -> Result(String, Nil) { Ok("extra ran") })
 }
 
@@ -125,7 +127,7 @@ fn sample_server() -> server.Server(String) {
 /// A handler that reports its pid, waits for its cancellation selector,
 /// reports that it saw it, and then keeps running regardless.
 fn stubborn_tool() -> tool.Tool(Subject(Probe)) {
-  tool.define("stubborn", codec.success(Nil), codec.success(Nil))
+  tool.define("stubborn", test_codec.no_input(), test_codec.no_input())
   |> tool.handle_call(fn(call, _input) {
     let probe = tool.context(call)
     process.send(probe, HandlerStarted(process.self()))
@@ -141,7 +143,7 @@ fn stubborn_tool() -> tool.Tool(Subject(Probe)) {
 /// A handler that, once cancelled, spends 100 ms stopping work it started
 /// elsewhere, reports it, and returns.
 fn cooperative_tool() -> tool.Tool(Subject(Probe)) {
-  tool.define("cooperative", codec.success(Nil), codec.success(Nil))
+  tool.define("cooperative", test_codec.no_input(), test_codec.no_input())
   |> tool.handle_call(fn(call, _input) {
     let probe = tool.context(call)
     process.send(probe, HandlerStarted(process.self()))
@@ -1022,7 +1024,7 @@ pub fn carried_meta_correlation_names_the_request_test() {
     capture(telemetry.exchange_closed_event(), label, fn(m) { m.listener })
   let seen = process.new_subject()
   let echo_correlation =
-    tool.define("whoami", codec.success(Nil), codec.string())
+    tool.define("whoami", test_codec.no_input(), codec.string())
     |> tool.handle_call(fn(call, _) {
       process.send(seen, tool.correlation(call))
       Ok(tool.complete("ok"))
@@ -1357,7 +1359,7 @@ pub fn runtime_progress_backpressure_bounds_mailbox_test() {
   let observations = process.new_subject()
   let gate = start_sink_gate()
   let burst =
-    tool.define("progress_burst", codec.success(Nil), codec.success(Nil))
+    tool.define("progress_burst", test_codec.no_input(), test_codec.no_input())
     |> tool.handle_call(fn(call, _input) {
       report_progress_burst(call, 1, 128)
       process.send(tool.context(call), ProgressBurstFinished)
