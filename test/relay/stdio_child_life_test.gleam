@@ -39,6 +39,9 @@ fn halt() -> Nil
 @external(erlang, "relay_child_life_ffi", "start_vm")
 fn start_vm(function: String) -> Port
 
+@external(erlang, "relay_child_life_ffi", "start_vm_ignoring_hup")
+fn start_vm_ignoring_hup(function: String) -> Port
+
 @external(erlang, "relay_child_life_ffi", "vm_groups")
 fn vm_groups(vm: Port) -> List(Int)
 
@@ -220,6 +223,28 @@ pub fn close_without_ports() -> Nil {
   process.sleep_forever()
 }
 
+/// A VM that ignores HUP, as one started with `nohup` does, starts programs that
+/// ignore it too. The close still reaches the launcher.
+pub fn a_vm_that_ignores_hup_ends_its_child_test_() -> #(Atom, Int, fn() -> Nil) {
+  use <- seconds(40)
+  let vm = start_vm_ignoring_hup("close_and_go_on")
+  let assert [group] = vm_groups(vm)
+  let gone = wait_until_gone(group, 50)
+  kill_vm(vm)
+  assert gone
+}
+
+/// Runs in a VM of its own, which goes on.
+pub fn close_and_go_on() -> Nil {
+  let #(peer, _) =
+    shell(hangs)
+    |> client.with_exit_grace(duration.seconds(1))
+    |> start
+  tell_groups()
+  client.close(peer)
+  process.sleep_forever()
+}
+
 /// The launcher is a shell script, and its own names are not the child's.
 pub fn the_child_gets_every_variable_as_it_was_given_test() -> Nil {
   let done = new_file()
@@ -304,6 +329,21 @@ pub fn a_child_that_exits_leaves_nothing_behind_test_() -> #(
   let assert Error(error) = client.discover(peer)
   let assert client.ClientClosed(client.NotSent) = client.reason(error)
   client.close(peer)
+}
+
+/// The child has exited, and what it left behind still holds its output. There is
+/// no shell left to end, and `close` does not try for five seconds.
+pub fn a_close_after_the_child_exits_returns_at_once_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
+  use <- seconds(30)
+  let #(peer, group) = start(shell(leaves))
+  assert wait_until(25, fn() { !runs(group) })
+  assert alive(group)
+  close(peer)
+  assert wait_until_gone(group, 25)
 }
 
 /// A child that behaves gets its time, and one that hangs gets no more.

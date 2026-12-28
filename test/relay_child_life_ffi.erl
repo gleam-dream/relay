@@ -1,6 +1,6 @@
 %% Operating-system processes, as the child life tests see them.
 -module(relay_child_life_ffi).
--export([groups/0, alive/1, runs/1, writer_waits/1, exits_within/2, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0, take_all_ports/1]).
+-export([groups/0, alive/1, runs/1, writer_waits/1, exits_within/2, start_vm/1, start_vm_ignoring_hup/1, vm_groups/1, kill_vm/1, tell_groups/0, take_all_ports/1]).
 
 %% Erlang starts each program as the leader of a process group of its own, so
 %% the program's id is also the id of the group that holds all it started.
@@ -34,13 +34,21 @@ exits_within(Port, Ms) ->
 
 %% Runs Function of the test module in a VM of its own.
 start_vm(Function) ->
+    start_vm(os:find_executable("erl"), [], Function).
+
+%% As `nohup` starts a program: it ignores HUP, and so does all that it starts.
+start_vm_ignoring_hup(Function) ->
+    Ignore = ["-c", "trap '' HUP; exec \"$@\"", "sh", os:find_executable("erl")],
+    start_vm("/bin/sh", Ignore, Function).
+
+start_vm(Executable, First, Function) ->
     Paths = lists:append([["-pa", Path] || Path <- code:get_path(), filelib:is_dir(Path)]),
     %% In a process of its own, because output waits until `-eval` is done.
     Call = "spawn(fun 'relay@stdio_child_life_test':" ++ binary_to_list(Function) ++ "/0).",
     erlang:open_port(
-        {spawn_executable, os:find_executable("erl")},
+        {spawn_executable, Executable},
         [stream, binary, use_stdio, exit_status,
-         {args, ["+Q", "1024", "-noshell", "-noinput"] ++ Paths ++ ["-eval", Call]}]
+         {args, First ++ ["+Q", "1024", "-noshell", "-noinput"] ++ Paths ++ ["-eval", Call]}]
     ).
 
 %% In that VM: names its groups to the VM that started it.

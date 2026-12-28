@@ -49,6 +49,10 @@ seconds. By then Relay has read the exit status and sends no signal. A small
 program sends the signal. When the system cannot start one, Relay tries again for
 five seconds.
 
+That signal is `KILL`. A program ignores the signals that its parent ignored when
+it started, so under `nohup` the shell ignores `HUP`. It would then stay, and the
+launcher would not see that the client closed.
+
 In a container the first process may never wait for a parent that has ended. The
 launcher therefore reads the state of the parent from `/proc`, where there is one.
 
@@ -89,6 +93,12 @@ launcher therefore reads the state of the parent from `/proc`, where there is on
 - `a_request_of_any_size_does_not_keep_the_child_test_` closes clients whose child
   has read nothing of a request of 10 bytes to 400 kB.
 - `a_vm_ends_after_close_test_` closes such a client and halts the VM at once.
+- `a_vm_that_ignores_hup_ends_its_child_test_` closes a client in a VM started as
+  `nohup` does.
+- `a_vm_without_free_ports_ends_its_child_test_` closes one in a VM that can start
+  no program for a second.
+- `a_close_after_the_child_exits_returns_at_once_test_` closes one whose child has
+  exited and left a program behind.
 - `a_child_that_exits_leaves_nothing_behind_test_` covers the child that exits, and
   `a_child_that_closes_its_input_goes_on_test_` the one that only stops reading.
 - `the_exit_grace_is_a_setting_test_` sees a child finish its work in time.
