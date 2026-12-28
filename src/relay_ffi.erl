@@ -34,7 +34,7 @@
     watch_client_close/1,
     set_send_timeout/2,
     decode_base64_strict/1,
-    start_stdio_client_port/4,
+    start_stdio_client_port/5,
     send_stdio_client_request/2,
     send_stdio_client_notification/2,
     close_stdio_client_port/1,
@@ -490,7 +490,7 @@ child_environment(OsType, Inherited, Added) ->
                               not lists:member(Key(Name), Kept)],
     Unset ++ Explicit.
 
-start_stdio_client_port(CmdBin, ArgsList, Added, GleamSubject) ->
+start_stdio_client_port(CmdBin, ArgsList, Added, Launcher, GleamSubject) ->
     Parent = self(),
     OpenRef = make_ref(),
     Cmd = binary_to_list(CmdBin),
@@ -498,11 +498,12 @@ start_stdio_client_port(CmdBin, ArgsList, Added, GleamSubject) ->
     Env = child_environment(Added),
     case resolve_stdio_executable(Cmd) of
         {error, Reason} -> {error, Reason};
-        {ok, Executable} ->
+        {ok, Resolved} ->
+            {Executable, AllArgs, Hangup} = launched(Resolved, Args, Launcher),
             {Pid, Monitor} = spawn_monitor(fun() ->
                 try erlang:open_port(
                     {spawn_executable, Executable},
-                    [stream, binary, use_stdio, exit_status, {args, Args}, {env, Env}]
+                    [stream, binary, use_stdio, exit_status, {args, AllArgs}, {env, Env}]
                 ) of
                     Port ->
                         Parent ! {port_ready, OpenRef, {ok, self()}},
@@ -512,7 +513,7 @@ start_stdio_client_port(CmdBin, ArgsList, Added, GleamSubject) ->
                             LoopMon = erlang:monitor(process, Loop),
                             client_port_writer(Port, GleamSubject, LoopMon)
                         end),
-                        client_port_loop(Port, GleamSubject, ParentMon, Writer)
+                        client_port_loop(Port, GleamSubject, ParentMon, Writer, Hangup)
                 catch
                     Class:OpenReason ->
                         Parent ! {port_ready, OpenRef,
@@ -532,6 +533,39 @@ start_stdio_client_port(CmdBin, ArgsList, Added, GleamSubject) ->
                 exit(Pid, kill),
                 {error, <<"stdio child startup timed out">>}
             end
+    end.
+
+%% Windows has no process groups and no `sh`. There the program is started
+%% itself, as on a system without one of the launcher's programs. So is a file
+%% that nobody may execute, because `open_port` refuses it and a shell does not.
+launched(Executable, Args, {Script, Grace, Force}) ->
+    Shell = "/bin/sh",
+    Sleep = os:find_executable("sleep"),
+    Usable = element(1, os:type()) =:= unix
+        andalso filelib:is_regular(Shell)
+        andalso Sleep =/= false
+        andalso os:find_executable(Executable) =/= false,
+    case Usable of
+        false ->
+            {Executable, Args, fun(_) -> ok end};
+        true ->
+            {Shell,
+             ["-c", binary_to_list(Script), "relay-launcher",
+              Sleep, integer_to_list(Grace), integer_to_list(Force),
+              Executable | Args],
+             fun(OsPid) -> hang_up(Shell, OsPid) end}
+    end.
+
+%% `error` when the system could not start the program that sends the signal.
+hang_up(Shell, OsPid) ->
+    try erlang:open_port(
+        {spawn_executable, Shell},
+        [exit_status, stderr_to_stdout,
+         {args, ["-c", "kill -HUP \"$1\"", "relay-launcher", integer_to_list(OsPid)]}]
+    ) of
+        Port -> receive {Port, {exit_status, _}} -> ok after 5000 -> ok end
+    catch
+        error:_ -> error
     end.
 
 resolve_stdio_executable(Cmd) ->
@@ -558,23 +592,53 @@ resolve_stdio_executable(Cmd) ->
 
 %% Never waits for the child: only the writer does. So it passes on what the
 %% child sends, and closes the port, while the child reads nothing.
-client_port_loop(Port, GleamSubject, ParentMon, Writer) ->
+client_port_loop(Port, GleamSubject, ParentMon, Writer, Hangup) ->
     receive
         {Port, {data, Data}} ->
             gleam@erlang@process:send(GleamSubject, {output, Data}),
-            client_port_loop(Port, GleamSubject, ParentMon, Writer);
+            client_port_loop(Port, GleamSubject, ParentMon, Writer, Hangup);
         %% The owner monitors this process, so its exit reports the child's.
         {Port, {exit_status, _}} ->
             ok;
         {Kind, Bytes} when Kind =:= request; Kind =:= notification ->
             Writer ! {Kind, Bytes},
-            client_port_loop(Port, GleamSubject, ParentMon, Writer);
+            client_port_loop(Port, GleamSubject, ParentMon, Writer, Hangup);
         {'DOWN', ParentMon, process, _, _} ->
-            try erlang:port_close(Port) catch _:_ -> ok end,
-            ok;
+            close_client_port(Port, Writer, Hangup);
         close ->
-            try erlang:port_close(Port) catch _:_ -> ok end,
-            ok
+            close_client_port(Port, Writer, Hangup)
+    end.
+
+%% The launcher ends the child once its shell is gone, so the shell is ended
+%% first. Its id cannot name another program here. It is also the id of the
+%% process group, and that group stays for two seconds after the shell has ended
+%% by itself; by then its exit status is here.
+close_client_port(Port, Writer, Hangup) ->
+    WriterMon = erlang:monitor(process, Writer),
+    exit(Writer, kill),
+    receive {'DOWN', WriterMon, process, _, _} -> ok end,
+    end_launcher(Port, Hangup, 50),
+    try erlang:port_close(Port) catch _:_ -> ok end.
+
+%% Without a free process or file the signal cannot be sent. Then this tries
+%% again, ten times a second.
+end_launcher(_Port, _Hangup, 0) ->
+    ok;
+end_launcher(Port, Hangup, Tries) ->
+    receive
+        {Port, {exit_status, _}} -> ok
+    after 0 ->
+        case erlang:port_info(Port, os_pid) of
+            undefined ->
+                ok;
+            {os_pid, OsPid} ->
+                case Hangup(OsPid) of
+                    ok -> ok;
+                    error ->
+                        timer:sleep(100),
+                        end_launcher(Port, Hangup, Tries - 1)
+                end
+        end
     end.
 
 %% A command to a port whose child does not read suspends its caller, until
@@ -610,9 +674,12 @@ send_stdio_client_notification(Pid, Bytes) ->
     Pid ! {notification, Bytes},
     nil.
 
+%% Waits until the launcher was told, so that the VM may stop at once. That is a
+%% few milliseconds, and never a wait for the child.
 close_stdio_client_port(Pid) ->
+    Monitor = erlang:monitor(process, Pid),
     Pid ! close,
-    nil.
+    receive {'DOWN', Monitor, process, _, _} -> nil end.
 
 printable(Bin) when is_binary(Bin) -> Bin;
 printable(Term) -> unicode:characters_to_binary(io_lib:format("~p", [Term])).

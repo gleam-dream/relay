@@ -3,6 +3,40 @@
 This file starts after Relay 0.5.1. For earlier versions, see the
 [migration guide](docs/MIGRATION.md) and the Git history.
 
+## Unreleased
+
+### Added
+
+- `client.with_exit_grace(duration)` sets how long a stdio child may take to
+  finish once its input has ended. The default is 10 seconds.
+
+### Changed
+
+- **On Linux and macOS a stdio child now ends with its client, and so does
+  everything it started.** Before, a program that ignored the end of its input
+  kept running after `client.close`, and after the application was killed.
+  - After `client.close` the child has 10 seconds to finish. Then it gets `TERM`,
+    and 2 seconds later `KILL`. `close` does not wait for this, so a new client
+    can overlap with the old child for about 13 seconds.
+  - **If your server needs longer to finish, raise the time:**
+
+    ```gleam
+    // Before
+    client.stdio("my-server", [])
+
+    // After
+    client.stdio("my-server", [])
+    |> client.with_exit_grace(duration.seconds(60))
+    ```
+
+  - When a child exits by itself, what it left running is ended too. A program
+    that must live on has to leave the process group, as a daemon does.
+  - Relay starts the child through a small fixed `/bin/sh` script, never reading
+    the command as shell text. Each child has four small helper
+    processes and sees the extra variables `PWD`, `SHLVL` and, on some systems,
+    `_`.
+  - On Windows, and without `/bin/sh` or `sleep`, nothing changes.
+
 ## 0.6.0
 
 ### Changed

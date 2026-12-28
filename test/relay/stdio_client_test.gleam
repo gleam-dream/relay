@@ -902,7 +902,7 @@ pub fn connecting_ends_at_its_timeout_test() {
     stdio_client.connect(
       fn() {
         process.sleep(1500)
-        stdio_client.Command("/bin/cat", [], [])
+        stdio_client.Command("/bin/cat", [], [], 10)
       },
       timeout_ms: 100,
       max_frame_bytes: 1000,
