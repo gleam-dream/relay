@@ -1,9 +1,10 @@
 //// An MCP client for the `2026-07-28` revision, over Streamable HTTP, a
 //// local stdio child process, or a server in the same VM.
 ////
-//// Build a `Config` with `http(url)`, `stdio(executable, arguments)` or
-//// `in_process(server, context)`, adjust it with the `with_*` setters, and
-//// `connect`. Then:
+//// Build a `Config` with `http(url)`, `command(executable, arguments) |> stdio`
+//// or `in_process(server, context)`, adjust it with the `with_*` setters, and
+//// `connect`. Settings that only a child process has are set on the `Command`,
+//// before `stdio`. Then:
 ////
 //// - `call(client, definition, input)` calls a tool with the same
 ////   `relay/tool.Definition` the server registered, and decodes its output;
@@ -67,8 +68,8 @@
 //// | response size | 1 MiB | `with_max_response_bytes` |
 //// | HTTP request size | 1 MiB, then `InvalidArguments` | HTTP Gun's `with_max_request_body_bytes`, through `with_http_client` |
 //// | listings | 256 pages, 10,000 items | `with_listing_limits` |
-//// | stdio pending calls | 64, then `TooManyPendingCalls` | `with_max_pending_calls` |
-//// | time for a stdio child to finish after `close` | 10 s | `with_exit_grace` |
+//// | stdio pending calls | 64, then `TooManyPendingCalls` | `with_max_pending_calls`, on the `Command` |
+//// | time for a stdio child to finish after `close` | 10 s | `with_exit_grace`, on the `Command` |
 //// | input methods advertised | none | `with_input_methods` |
 //// | headers over plain HTTP to a non-loopback host | refused | `allow_plaintext_headers` |
 //// | retries | none: decide with `evidence` | |
@@ -127,8 +128,19 @@ const protocol_version = "2026-07-28"
 
 type Target {
   HttpTarget(secure: Bool, host: String, port: Int, path: String)
-  StdioTarget(command: fn() -> #(String, List(String)))
+  StdioTarget(command: Command)
   InProcessTarget(open: fn(Int) -> Result(Peer, Nil))
+}
+
+/// A program to launch as a stdio child, with the settings that only such a
+/// child has. Build it with `command`, and turn it into a `Config` with `stdio`.
+pub opaque type Command {
+  Command(
+    program: fn() -> #(String, List(String)),
+    environment: fn() -> List(#(String, String)),
+    exit_grace: Duration,
+    max_pending_calls: Int,
+  )
 }
 
 /// How to reach a server. Build it with `http`, `stdio` or `in_process`;
@@ -147,10 +159,7 @@ pub opaque type Config {
     plaintext_headers: Bool,
     ca_cert_file: Option(String),
     http_client: Option(http_gun.Client),
-    max_pending_calls: Int,
-    exit_grace: Duration,
     label: Option(String),
-    environment: fn() -> List(#(String, String)),
   )
 }
 
@@ -168,10 +177,7 @@ fn defaults(target: Target) -> Config {
     plaintext_headers: False,
     ca_cert_file: None,
     http_client: None,
-    max_pending_calls: 64,
-    exit_grace: duration.seconds(10),
     label: None,
-    environment: fn() { [] },
   )
 }
 
@@ -298,10 +304,68 @@ fn unbracket(host: String) -> String {
   }
 }
 
+/// A program that `stdio` launches, with its arguments. Both are held in a
+/// closure, so they do not print in `string.inspect`, crash reports or logs. They
+/// are never read as shell text.
+///
+/// ```gleam
+/// client.command("my-server", ["--flag"])
+/// |> client.with_environment([#("TOKEN", token)])
+/// |> client.with_exit_grace(duration.seconds(60))
+/// |> client.stdio
+/// |> client.with_timeout(duration.seconds(5))
+/// |> client.connect
+/// ```
+///
+/// The child does not inherit this VM's environment. It receives only the
+/// variables a program needs to run (`HOME`, `LOGNAME`, `PATH`, `SHELL`,
+/// `TERM` and `USER`; on Windows the system and profile directories,
+/// `PATH`, `TEMP` and `USERNAME`, names compared without case), and the
+/// ones added with `with_environment`. The allow-list holds against the
+/// environment at launch, not against an `os:putenv` that another process
+/// in this VM makes while the child launches.
+pub fn command(executable: String, arguments: List(String)) -> Command {
+  Command(
+    program: fn() { #(executable, arguments) },
+    environment: fn() { [] },
+    exit_grace: duration.seconds(10),
+    max_pending_calls: 64,
+  )
+}
+
+/// Adds variables to the child's environment, on top of the allow-listed ones it
+/// inherits; a variable named here replaces an inherited one. Each call adds to
+/// the earlier ones. The values are held in a closure, so they do not print in
+/// `string.inspect`, crash reports or logs. A name must be non-empty and contain
+/// no `=`, and no name or value may contain a NUL byte; `connect` refuses
+/// anything else with `InvalidConfig(Environment)`.
+pub fn with_environment(
+  command: Command,
+  variables: List(#(String, String)),
+) -> Command {
+  let earlier = command.environment
+  Command(..command, environment: fn() { list.append(earlier(), variables) })
+}
+
+/// How long the child may run once its input has ended, which `close` does. After
+/// that, the child and what it started are asked to stop with `TERM`, and two
+/// seconds later they are ended with `KILL`. The time is rounded up to whole
+/// seconds, and can be a second longer. Give a server more when it finishes calls
+/// that take longer than this. `connect` refuses a negative time with
+/// `InvalidConfig(ExitGrace)`. It has no effect on Windows; see `stdio`.
+pub fn with_exit_grace(command: Command, grace: Duration) -> Command {
+  Command(..command, exit_grace: grace)
+}
+
+/// How many calls and opening listens may wait for the child at once. One more
+/// fails with `TooManyPendingCalls`. `connect` refuses a count below 1 with
+/// `InvalidConfig(MaxPendingCalls)`.
+pub fn with_max_pending_calls(command: Command, count: Int) -> Command {
+  Command(..command, max_pending_calls: count)
+}
+
 /// A server launched as a local child process that speaks MCP on its
-/// standard input and output. The command is held in a closure, so it does not
-/// print in `string.inspect`, crash reports or logs. It is never read as shell
-/// text.
+/// standard input and output.
 ///
 /// The child ends with its client, and so does everything it started: after
 /// `close`, after the process that connected crashes or is killed, and also when
@@ -319,17 +383,11 @@ fn unbracket(host: String) -> String {
 ///   ignores that, and what it started, can keep running;
 /// - the end of a VM with `halt` or `init:stop` while a child does not read a
 ///   large request. The VM waits until the child ends. Close the client first,
-///   and the wait is at most the exit grace and four seconds.
-///
-/// The child does not inherit this VM's environment. It receives only the
-/// variables a program needs to run (`HOME`, `LOGNAME`, `PATH`, `SHELL`,
-/// `TERM` and `USER`; on Windows the system and profile directories,
-/// `PATH`, `TEMP` and `USERNAME`, names compared without case), and the
-/// ones added with `with_environment`. The allow-list holds against the
-/// environment at launch, not against an `os:putenv` that another process
-/// in this VM makes while the child launches.
-pub fn stdio(executable: String, arguments: List(String)) -> Config {
-  defaults(StdioTarget(fn() { #(executable, arguments) }))
+///   and the wait is at most the exit grace and four seconds;
+/// - a system that can start no program for five seconds after `close`. A child
+///   that ignores the end of its input then runs until this VM ends.
+pub fn stdio(command: Command) -> Config {
+  defaults(StdioTarget(command))
 }
 
 /// A server in this VM, served through its own `relay/runtime` with this
@@ -417,21 +475,6 @@ pub fn allow_plaintext_headers(config: Config) -> Config {
   Config(..config, plaintext_headers: True)
 }
 
-/// Adds variables to a stdio child's environment, on top of the allow-listed
-/// ones it inherits; a variable named here replaces an inherited one. Each
-/// call adds to the earlier ones. The values are held in a closure, so they
-/// do not print in `string.inspect`, crash reports or logs. A name must be
-/// non-empty and contain no `=`, and no name or value may contain a NUL
-/// byte; `connect` refuses the configuration otherwise, and for an HTTP or
-/// in-process target, with `InvalidConfig(Environment)`.
-pub fn with_environment(
-  config: Config,
-  variables: List(#(String, String)),
-) -> Config {
-  let earlier = config.environment
-  Config(..config, environment: fn() { list.append(earlier(), variables) })
-}
-
 /// Trusts the CA certificates in this PEM file instead of the system's, for
 /// HTTPS.
 pub fn with_ca_cert_file(config: Config, path: String) -> Config {
@@ -443,21 +486,6 @@ pub fn with_ca_cert_file(config: Config, path: String) -> Config {
 /// request to the URL's host and never stops the client.
 pub fn with_http_client(config: Config, client: http_gun.Client) -> Config {
   Config(..config, http_client: Some(client))
-}
-
-/// How many calls and opening listens may wait for a stdio child at once.
-/// One more fails with `TooManyPendingCalls`.
-pub fn with_max_pending_calls(config: Config, count: Int) -> Config {
-  Config(..config, max_pending_calls: count)
-}
-
-/// How long a stdio child may run once its input has ended, which `close`
-/// does. After that, the child and what it started are asked to stop with
-/// `TERM`, and two seconds later they are ended with `KILL`. The time is
-/// rounded up to whole seconds, and can be a second longer. Give a server more when it finishes calls that
-/// take longer than this. It has no effect on Windows; see `stdio`.
-pub fn with_exit_grace(config: Config, grace: Duration) -> Config {
-  Config(..config, exit_grace: grace)
 }
 
 /// The `client` label in Relay's client telemetry, and the HTTP Gun label of
@@ -480,6 +508,7 @@ pub type ConfigField {
   MaxPendingCalls
   Headers
   Environment
+  ExitGrace
 }
 
 /// Whether the server may have received a request.
@@ -797,6 +826,7 @@ fn config_field_name(field: ConfigField) -> String {
     MaxPendingCalls -> "the pending call limit"
     Headers -> "the request headers"
     Environment -> "the stdio child environment"
+    ExitGrace -> "the stdio child exit grace"
   }
 }
 
@@ -890,7 +920,6 @@ fn validate(config: Config) -> Result(Config, Error) {
     _ if config.max_response_bytes <= 0 -> Error(config_error(MaxResponseBytes))
     _ if config.max_listing_pages <= 0 || config.max_listing_items <= 0 ->
       Error(config_error(ListingLimits))
-    _ if config.max_pending_calls <= 0 -> Error(config_error(MaxPendingCalls))
     _ ->
       case
         ms(config.timeout) > 0,
@@ -900,23 +929,32 @@ fn validate(config: Config) -> Result(Config, Error) {
         False, _, _ -> Error(config_error(RequestTimeout))
         _, False, _ -> Error(config_error(ConnectTimeout))
         _, _, False -> Error(config_error(ListenTimeout))
-        True, True, True -> {
-          let environment = config.environment()
-          let environment_fits = case config.target {
-            StdioTarget(_) -> valid_environment(environment)
-            HttpTarget(..) | InProcessTarget(_) -> environment == []
-          }
+        True, True, True ->
           case config.ca_cert_file, config.target {
-            _, _ if !environment_fits -> Error(config_error(Environment))
             Some(""), _ -> Error(config_error(CaCertFile))
             Some(_), HttpTarget(secure: False, ..) ->
               Error(config_error(CaCertFile))
             Some(_), StdioTarget(_) | Some(_), InProcessTarget(_) ->
               Error(config_error(CaCertFile))
+            None, StdioTarget(command) ->
+              validate_command(command) |> result.replace(config)
             _, _ -> Ok(config)
           }
-        }
       }
+  }
+}
+
+fn validate_command(command: Command) -> Result(Nil, Error) {
+  // A negative duration of less than a second has -1 here. `duration.compare`
+  // ignores the sign.
+  let #(grace_seconds, _) =
+    duration.to_seconds_and_nanoseconds(command.exit_grace)
+  case valid_environment(command.environment()) {
+    False -> Error(config_error(Environment))
+    True if command.max_pending_calls <= 0 ->
+      Error(config_error(MaxPendingCalls))
+    True if grace_seconds < 0 -> Error(config_error(ExitGrace))
+    True -> Ok(Nil)
   }
 }
 
@@ -959,12 +997,16 @@ pub fn connect(config: Config) -> Result(Client, Error) {
 /// waiting for them. They fail with `ClientClosed`, and so does every later
 /// call: with `NotSent` when nothing was sent, as during HTTP header
 /// acquisition, and with `MaybeSent` once the request was dispatched; an
-/// acknowledged stdio or in-process stream says `Completed`. Over
-/// HTTP its connection closes, which cancels it on the server; over stdio the
-/// input of the child ends, and the child may run for up to about 13 seconds
-/// more (`with_exit_grace`), so a new client can overlap with the old child;
-/// in process its handler is cancelled and keeps the runtime's cancellation
-/// grace.
+/// acknowledged stdio or in-process stream says `Completed`.
+///
+/// - Over HTTP its connection closes, which cancels it on the server.
+/// - Over stdio the input of the child ends. The child may run for up to about
+///   13 seconds more, or longer with a longer `with_exit_grace`, so a new client
+///   can overlap with the old child. `close` does not wait for the child. It
+///   returns when the child's launcher was told, which takes a few milliseconds,
+///   or up to about five seconds when the system can start no program.
+/// - In process its handler is cancelled and keeps the runtime's cancellation
+///   grace.
 ///
 /// A caller's HTTP Gun client (`with_http_client`) is not stopped, and `close`
 /// ends nothing on it: calls in flight run until they end, and later calls are
@@ -1644,23 +1686,20 @@ fn event_data(event: String) -> Option(BitArray) {
 
 // --- stdio and in process ----------------------------------------------------
 
-fn stdio_peer(
-  config: Config,
-  command: fn() -> #(String, List(String)),
-) -> Result(Peer, Error) {
+fn stdio_peer(config: Config, command: Command) -> Result(Peer, Error) {
   stdio_client.connect(
     fn() {
-      let #(executable, arguments) = command()
+      let #(executable, arguments) = command.program()
       stdio_client.Command(
         executable:,
         arguments:,
-        environment: config.environment(),
-        exit_grace: whole_seconds(config.exit_grace),
+        environment: command.environment(),
+        exit_grace: whole_seconds(command.exit_grace),
       )
     },
     timeout_ms: ms(config.connect_timeout),
     max_frame_bytes: config.max_response_bytes,
-    max_pending: config.max_pending_calls,
+    max_pending: command.max_pending_calls,
     // Observers are application code, so they must not run in the owner.
     rejected: fn(detail) {
       let meta = telemetry.ClientOutputRejectedMeta(detail, config.label)

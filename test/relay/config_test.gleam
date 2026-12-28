@@ -189,9 +189,6 @@ pub fn configured_http_lifecycle_test() {
   client.connect(client.with_listing_limits(config, 10, 0))
   |> refused
   |> should.equal(Ok(client.ListingLimits))
-  client.connect(client.with_max_pending_calls(config, 0))
-  |> refused
-  |> should.equal(Ok(client.MaxPendingCalls))
   http.stop(running)
 }
 
@@ -217,12 +214,24 @@ pub fn http_connect_is_lazy_test() {
 }
 
 pub fn stdio_config_validates_and_hides_its_command_test() {
-  let config = client.stdio("/bin/echo", ["relay-secret-argument"])
+  let command = client.command("/bin/echo", ["relay-secret-argument"])
+  let config = client.stdio(command)
   string.contains(string.inspect(config), "relay-secret-argument")
   |> should.be_false
-  client.connect(client.with_max_pending_calls(config, 0))
+  let connect = fn(command) { client.connect(client.stdio(command)) }
+  connect(client.with_max_pending_calls(command, 0))
   |> refused
   |> should.equal(Ok(client.MaxPendingCalls))
+  // A time of less than a second is rounded up, but not a negative one.
+  [duration.seconds(-1), duration.milliseconds(-500)]
+  |> list.each(fn(grace) {
+    connect(client.with_exit_grace(command, grace))
+    |> refused
+    |> should.equal(Ok(client.ExitGrace))
+  })
+  let assert Ok(peer) =
+    connect(client.with_exit_grace(command, duration.seconds(0)))
+  client.close(peer)
   client.connect(client.with_ca_cert_file(config, "ca.pem"))
   |> refused
   |> should.equal(Ok(client.CaCertFile))

@@ -1,5 +1,5 @@
 //// Serve over stdio. A client launches the server as a child process with
-//// `client.stdio("my_server", ["--flag"])`. Stdio enforces no authorization:
+//// `client.stdio(client.command("my_server", ["--flag"]))`. Stdio enforces no authorization:
 //// run it under a trusted parent process.
 ////
 //// Start the VM with `-noinput`, so that Relay is the only reader of standard

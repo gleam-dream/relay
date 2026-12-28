@@ -9,7 +9,6 @@ import gleam/bit_array
 import gleam/dynamic.{type Dynamic}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Pid, type Subject}
-import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{Some}
@@ -32,7 +31,7 @@ pub type FromChild {
 
 /// What to launch: the executable, its arguments, and the variables added
 /// to the child's allow-listed environment. `exit_grace` is how many seconds it
-/// may run once its input has ended.
+/// may run once its input has ended, zero or more.
 pub type Command {
   Command(
     executable: String,
@@ -132,7 +131,7 @@ pub fn connect(
     open: fn(output) {
       let Command(executable:, arguments:, environment:, exit_grace:) =
         command()
-      let launcher = #(launcher, int.max(0, exit_grace), force_after_seconds)
+      let launcher = #(launcher, exit_grace, force_after_seconds)
       start_port(executable, arguments, environment, launcher, output)
       |> result.map(link(_, max_frame_bytes, rejected))
       |> result.replace_error(Nil)

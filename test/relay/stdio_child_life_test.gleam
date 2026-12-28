@@ -69,13 +69,13 @@ const grandchild = "sh -c 'trap \"\" TERM; exec sleep 60' & exec sleep 60"
 /// Leaves a program behind that ignores a request to stop and holds the output.
 const leaves = "sh -c 'trap \"\" TERM; exec sleep 60' & sleep 1"
 
-fn shell(script: String) -> client.Config {
-  client.stdio("/bin/sh", ["-c", script])
+fn shell(script: String) -> client.Command {
+  client.command("/bin/sh", ["-c", script])
 }
 
-fn start(config: client.Config) -> #(client.Client, Int) {
+fn start(command: client.Command) -> #(client.Client, Int) {
   let before = groups()
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(peer) = client.connect(client.stdio(command))
   let assert [group] =
     list.filter(groups(), fn(id) { !list.contains(before, id) })
   #(peer, group)
@@ -90,8 +90,8 @@ fn ask(peer: client.Client, bytes: Int) -> Nil {
 
 /// Starts this child and sends it a request that no pipe can hold. When this
 /// returns, the write waits for the child.
-fn start_stuck(config: client.Config) -> #(client.Client, Int) {
-  let #(peer, group) = start(client.with_timeout(config, duration.seconds(30)))
+fn start_stuck(command: client.Command) -> #(client.Client, Int) {
+  let #(peer, group) = start(command)
   ask(peer, 1_000_000)
   assert wait_until(50, fn() { writer_waits(group) })
   #(peer, group)
@@ -169,7 +169,6 @@ pub fn a_request_of_any_size_does_not_keep_the_child_test_() -> #(
       let #(peer, group) =
         shell(hangs)
         |> client.with_exit_grace(duration.seconds(1))
-        |> client.with_timeout(duration.seconds(30))
         |> start
       ask(peer, size)
       #(size, peer, group)
@@ -250,7 +249,7 @@ pub fn the_child_gets_every_variable_as_it_was_given_test() -> Nil {
   let done = new_file()
   let given = [#("grace", "g"), #("force", "f"), #("sleep", "s"), #("id", "i")]
   let #(peer, _) =
-    client.stdio("/bin/sh", [
+    client.command("/bin/sh", [
       "-c",
       "echo \"$grace $force $sleep $id\" >\"$0\"; cat >/dev/null",
       done,
@@ -273,7 +272,7 @@ pub fn shell_options_for_the_child_do_not_reach_the_launcher_test_() -> #(
   let start_with = fn(options, grace, script) {
     let id = new_file()
     let #(peer, _) =
-      client.stdio("/bin/sh", ["-c", script, id])
+      client.command("/bin/sh", ["-c", script, id])
       |> client.with_environment([#("SHELLOPTS", options)])
       |> client.with_exit_grace(duration.seconds(grace))
       |> start
@@ -353,7 +352,7 @@ pub fn the_exit_grace_is_a_setting_test_() -> #(Atom, Int, fn() -> Nil) {
   let grace = client.with_exit_grace(_, duration.milliseconds(1500))
   let #(hanging, hanging_group) = start(grace(shell(hangs)))
   let #(finishing, finishing_group) =
-    client.stdio("/bin/sh", [
+    client.command("/bin/sh", [
       "-c",
       "cat >/dev/null; sleep 1; echo finished >\"$0\"",
       done,
@@ -402,7 +401,8 @@ for line in sys.stdin:
 pub fn arguments_are_never_shell_text_test() -> Nil {
   let arguments = ["", "two words", "$(exit 1)", "a'b\"c", "*", "-e", "x;y\nz"]
   let assert Ok(peer) =
-    client.stdio("python3", ["-c", tells_arguments, ..arguments])
+    client.command("python3", ["-c", tells_arguments, ..arguments])
+    |> client.stdio
     |> client.connect
   let assert Error(error) = client.discover(peer)
   let assert client.RpcError(1, message, _) = client.reason(error)
@@ -412,7 +412,8 @@ pub fn arguments_are_never_shell_text_test() -> Nil {
 
 pub fn a_file_that_nobody_may_execute_is_refused_test() -> Nil {
   let assert Error(error) =
-    client.stdio("./test/fixtures/stdio/scripted-peer.py", [])
+    client.command("./test/fixtures/stdio/scripted-peer.py", [])
+    |> client.stdio
     |> client.connect
   assert client.reason(error) == client.ConnectFailed
 }

@@ -151,11 +151,12 @@ fn presence_cases(
 
 fn discovery_peer(reply: String, rounds: Int) -> client.Client {
   let assert Ok(peer) =
-    client.stdio("python3", [
+    client.command("python3", [
       "test/fixtures/stdio/discovered-presence-peer.py",
       reply,
       int.to_string(rounds),
     ])
+    |> client.stdio
     |> client.connect
   peer
 }

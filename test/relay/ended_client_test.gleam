@@ -59,7 +59,8 @@ fn on_each_transport(test_with: fn(Transport) -> Nil) -> Nil {
       Transport("in process", fn() { testing.connect(slow_server(), Nil) }),
       Transport("stdio", fn() {
         let assert Ok(peer) =
-          client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+          client.command("python3", ["test/fixtures/stdio/scripted-peer.py"])
+          |> client.stdio
           |> client.connect
         peer
       }),
@@ -163,7 +164,9 @@ pub fn loop_through_a_cancelled_view_stops_test() {
 
 pub fn loop_through_a_client_whose_child_exited_stops_test() {
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "read line; exit 0"]) |> client.connect
+    client.command("/bin/sh", ["-c", "read line; exit 0"])
+    |> client.stdio
+    |> client.connect
   // The child exits during this call, so the server may have acted on it.
   assert attempts(fn() { client.discover(peer) }, True)
     == [client.ClientClosed(client.MaybeSent)]

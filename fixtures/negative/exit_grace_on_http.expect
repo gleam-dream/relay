@@ -1,0 +1,7 @@
+# A setting that only a stdio child has must not compile on an HTTP config.
+Type mismatch
+client.with_exit_grace(config, duration.seconds(60))
+Expected type:
+client.Command
+Found type:
+client.Config

@@ -7,6 +7,7 @@ import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
 import gleam/string
+import gleam/time/duration
 import json/blueprint/codec
 import relay/client
 import relay/completion
@@ -132,6 +133,15 @@ fn telemetry_doc_example() -> sinal.Attachment {
   }
 }
 
+fn command_doc_example(token: String) -> Result(client.Client, client.Error) {
+  client.command("my-server", ["--flag"])
+  |> client.with_environment([#("TOKEN", token)])
+  |> client.with_exit_grace(duration.seconds(60))
+  |> client.stdio
+  |> client.with_timeout(duration.seconds(5))
+  |> client.connect
+}
+
 fn testing_doc_example() {
   let input = {
     use <- codec.record
@@ -180,4 +190,7 @@ pub fn module_doc_examples_test() {
   let attachment = telemetry_doc_example()
   let _ = sinal.detach(attachment)
   testing_doc_example()
+  // No such program is installed.
+  let assert Error(error) = command_doc_example("token")
+  assert client.reason(error) == client.ConnectFailed
 }

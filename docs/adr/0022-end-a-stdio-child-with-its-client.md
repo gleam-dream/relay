@@ -15,6 +15,10 @@ In the first two cases the child gets time to finish: ten seconds, or what
 `client.with_exit_grace` says. Then its process group gets `TERM`, and two
 seconds later `KILL`. In the last case `TERM` goes out at once.
 
+The grace is a setting of `client.Command`, which only `client.stdio` takes. So
+are the other settings that only a stdio child has. An HTTP or in-process client
+cannot be given them.
+
 `client.close` returns once the launcher knows, which takes a few milliseconds,
 or up to five seconds when the system can start no program.
 It never waits for the child.
@@ -102,6 +106,9 @@ launcher therefore reads the state of the parent from `/proc`, where there is on
 - `a_child_that_exits_leaves_nothing_behind_test_` covers the child that exits, and
   `a_child_that_closes_its_input_goes_on_test_` the one that only stops reading.
 - `the_exit_grace_is_a_setting_test_` sees a child finish its work in time.
+- `stdio_config_validates_and_hides_its_command_test` sees `connect` refuse a
+  negative grace. The compile fixture `exit_grace_on_http` shows that an HTTP
+  configuration takes none.
 - `arguments_are_never_shell_text_test` passes arguments that a shell would
   change.
 - Windows is not tested.
