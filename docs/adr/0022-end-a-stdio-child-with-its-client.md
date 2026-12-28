@@ -44,7 +44,12 @@ Erlang makes each program the leader of a process group of its own. The launcher
 signals its own group, so it needs no process id, and those signals cannot reach
 another program. Relay's signal to the shell does use a process id, which is also
 the id of the group. When the child exits by itself, the group stays for two more
-seconds. By then Relay has read the exit status and sends no signal.
+seconds. By then Relay has read the exit status and sends no signal. A small
+program sends the signal. When the system cannot start one, Relay tries again for
+five seconds.
+
+In a container the first process may never wait for a parent that has ended. The
+launcher therefore reads the state of the parent from `/proc`, where there is one.
 
 ## Rejected
 
@@ -61,7 +66,10 @@ seconds. By then Relay has read the exit status and sends no signal.
   second. They end within two seconds of the child.
 - After `close` the old child can run beside a new one for about 13 seconds: up to
   one second until the launcher looks, ten seconds of grace, and two until `KILL`.
-- The child sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`.
+- The child sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`. The
+  launcher sets none of its own, so it replaces no variable that the child was given.
+- When the system can start no program for the whole five seconds after `close`, a
+  child that does not watch its input stays until the VM ends.
 - An executable text file without a `#!` line now runs as a shell script. Before,
   it could not be started.
 - A program that leaves the process group, as a daemon does, is not reached.

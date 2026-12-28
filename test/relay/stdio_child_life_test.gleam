@@ -42,6 +42,9 @@ fn kill_vm(vm: Port) -> Nil
 @external(erlang, "relay_child_life_ffi", "tell_groups")
 fn tell_groups() -> Nil
 
+@external(erlang, "relay_child_life_ffi", "take_all_ports")
+fn take_all_ports(ms: Int) -> Nil
+
 @external(erlang, "relay_ffi", "monotonic_time_ms")
 fn monotonic_ms() -> Int
 
@@ -162,6 +165,12 @@ pub fn a_request_of_any_size_does_not_keep_the_child_test_() -> #(
       ask(peer, size)
       #(size, peer, group)
     })
+  // The larger requests hold up their writer. The pipe and Erlang take the
+  // others, which leaves nothing to wait for.
+  list.each(children, fn(child) {
+    let #(size, _, group) = child
+    assert size < 100_000 || wait_until(50, fn() { writer_waits(group) })
+  })
   process.sleep(1000)
   list.each(children, fn(child) { close(child.1) })
   process.sleep(7000)
@@ -176,6 +185,49 @@ pub fn a_vm_ends_after_close_test_() -> #(Atom, Int, fn() -> Nil) {
   let assert [group] = vm_groups(vm)
   assert exits_within(vm, 9000)
   assert wait_until_gone(group, 25)
+}
+
+/// Relay starts a small program to end the launcher. A VM that can start none
+/// at that moment tries again.
+pub fn a_vm_without_free_ports_ends_its_child_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
+  use <- seconds(40)
+  let vm = start_vm("close_without_ports")
+  let assert [group] = vm_groups(vm)
+  let gone = wait_until_gone(group, 50)
+  kill_vm(vm)
+  assert gone
+}
+
+/// Runs in a VM of its own, which goes on.
+pub fn close_without_ports() -> Nil {
+  let #(peer, _) =
+    shell(hangs)
+    |> client.with_exit_grace(duration.seconds(1))
+    |> start
+  tell_groups()
+  take_all_ports(1000)
+  client.close(peer)
+  process.sleep_forever()
+}
+
+/// The launcher is a shell script, and its own names are not the child's.
+pub fn the_child_gets_every_variable_as_it_was_given_test() -> Nil {
+  let done = "build/child-life-" <> int.to_string(monotonic_ms())
+  let given = [#("grace", "g"), #("force", "f"), #("sleep", "s"), #("id", "i")]
+  let #(peer, _) =
+    client.stdio("/bin/sh", [
+      "-c",
+      "echo \"$grace $force $sleep $id\" >\"$0\"; cat >/dev/null",
+      done,
+    ])
+    |> client.with_environment(given)
+    |> start
+  assert wait_until(25, fn() { read_file(done) == Ok("g f s i\n") })
+  client.close(peer)
 }
 
 /// Runs in a VM of its own.

@@ -1,6 +1,6 @@
 %% Operating-system processes, as the child life tests see them.
 -module(relay_child_life_ffi).
--export([groups/0, alive/1, writer_waits/1, exits_within/2, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0]).
+-export([groups/0, alive/1, writer_waits/1, exits_within/2, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0, take_all_ports/1]).
 
 %% Erlang starts each program as the leader of a process group of its own, so
 %% the program's id is also the id of the group that holds all it started.
@@ -37,13 +37,30 @@ start_vm(Function) ->
     erlang:open_port(
         {spawn_executable, os:find_executable("erl")},
         [stream, binary, use_stdio, exit_status,
-         {args, ["-noshell", "-noinput"] ++ Paths ++ ["-eval", Call]}]
+         {args, ["+Q", "1024", "-noshell", "-noinput"] ++ Paths ++ ["-eval", Call]}]
     ).
 
 %% In that VM: names its groups to the VM that started it.
 tell_groups() ->
     io:format("groups ~w~n", [groups()]),
     nil.
+
+%% Leaves this VM without a free port, so that it can start no program, for Ms.
+take_all_ports(Ms) ->
+    Caller = self(),
+    Taker = spawn(fun() ->
+        take_ports(),
+        Caller ! {taken, self()},
+        timer:sleep(Ms)
+    end),
+    receive {taken, Taker} -> nil end.
+
+take_ports() ->
+    try erlang:open_port({spawn_driver, "ram_file_drv"}, []) of
+        _ -> take_ports()
+    catch
+        error:system_limit -> ok
+    end.
 
 vm_groups(Port) ->
     vm_groups(Port, <<>>).

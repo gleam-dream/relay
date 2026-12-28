@@ -43,9 +43,10 @@ pub type Command {
 }
 
 // Runs a command and ends its whole process group with it, or once Relay is
-// gone. Its arguments are the seconds before TERM, the seconds from TERM to
-// KILL, the path of `sleep`, and the command with its arguments. These are
-// never read as shell text.
+// gone. Its arguments are the path of `sleep`, the seconds before TERM, the
+// seconds from TERM to KILL, and the command with its arguments. These are
+// never read as shell text. The launcher sets no variable that the command
+// could see, because that would replace one that the command was given.
 //
 // Erlang starts each program as the leader of its own process group. The
 // launcher, the command and all that the command starts share that group, and
@@ -58,23 +59,28 @@ pub type Command {
 // parent, `erl_child_setup`, which goes with the VM, and this shell, which Relay
 // ends when the client closes. The second part waits for the command, also after
 // that. When the command exits, it ends what is left at once.
+//
+// `kill -0` also finds a process that has ended and that nobody has waited for.
+// On Linux the first process of a container may never wait for `erl_child_setup`,
+// so `ended` reads the state of the parent too. macOS always waits.
 const launcher =
   "
-grace=$1 force=$2 sleep=$3
-shift 3
 (
-  while kill -0 \"$PPID\" && kill -0 \"$$\"; do \"$sleep\" 1; done
+  ended() {
+    read -r id name state rest <\"/proc/$PPID/stat\" && [ \"$state\" = Z ]
+  }
+  while kill -0 \"$PPID\" && kill -0 \"$$\" && ! ended; do \"$1\" 1; done
   trap '' TERM
-  \"$sleep\" \"$grace\"
+  \"$1\" \"$2\"
   kill -TERM 0
-  \"$sleep\" \"$force\"
+  \"$1\" \"$3\"
   kill -KILL 0
 ) </dev/null >/dev/null 2>&1 &
 (
-  \"$@\"
+  (shift 3; exec \"$@\")
   trap '' TERM
   (
-    \"$sleep\" \"$force\"
+    \"$1\" \"$3\"
     kill -KILL 0
   ) </dev/null >/dev/null 2>&1 &
   kill -TERM 0

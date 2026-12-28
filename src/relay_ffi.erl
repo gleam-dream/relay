@@ -551,18 +551,22 @@ launched(Executable, Args, {Script, Grace, Force}) ->
         true ->
             {Shell,
              ["-c", binary_to_list(Script), "relay-launcher",
-              integer_to_list(Grace), integer_to_list(Force), Sleep,
+              Sleep, integer_to_list(Grace), integer_to_list(Force),
               Executable | Args],
              fun(OsPid) -> hang_up(Shell, OsPid) end}
     end.
 
+%% `error` when the system could not start the program that sends the signal.
 hang_up(Shell, OsPid) ->
-    Port = erlang:open_port(
+    try erlang:open_port(
         {spawn_executable, Shell},
         [exit_status, stderr_to_stdout,
          {args, ["-c", "kill -HUP \"$1\"", "relay-launcher", integer_to_list(OsPid)]}]
-    ),
-    receive {Port, {exit_status, _}} -> ok after 5000 -> ok end.
+    ) of
+        Port -> receive {Port, {exit_status, _}} -> ok after 5000 -> ok end
+    catch
+        error:_ -> error
+    end.
 
 resolve_stdio_executable(Cmd) ->
     case filename:pathtype(Cmd) of
@@ -613,14 +617,28 @@ close_client_port(Port, Writer, Hangup) ->
     WriterMon = erlang:monitor(process, Writer),
     exit(Writer, kill),
     receive {'DOWN', WriterMon, process, _, _} -> ok end,
+    end_launcher(Port, Hangup, 50),
+    try erlang:port_close(Port) catch _:_ -> ok end.
+
+%% Without a free process or file the signal cannot be sent. Then this tries
+%% again, ten times a second.
+end_launcher(_Port, _Hangup, 0) ->
+    ok;
+end_launcher(Port, Hangup, Tries) ->
     receive
         {Port, {exit_status, _}} -> ok
     after 0 ->
         case erlang:port_info(Port, os_pid) of
-            {os_pid, OsPid} -> Hangup(OsPid);
-            undefined -> ok
-        end,
-        try erlang:port_close(Port) catch _:_ -> ok end
+            undefined ->
+                ok;
+            {os_pid, OsPid} ->
+                case Hangup(OsPid) of
+                    ok -> ok;
+                    error ->
+                        timer:sleep(100),
+                        end_launcher(Port, Hangup, Tries - 1)
+                end
+        end
     end.
 
 %% A command to a port whose child does not read suspends its caller, until
