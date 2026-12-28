@@ -20,9 +20,9 @@ fn groups() -> List(Int)
 @external(erlang, "relay_child_life_ffi", "alive")
 fn alive(group: Int) -> Bool
 
-/// How many bytes for this child its pipe has not taken.
-@external(erlang, "relay_child_life_ffi", "unwritten")
-fn unwritten(group: Int) -> Int
+/// Whether the full pipe of this child holds up the process that writes to it.
+@external(erlang, "relay_child_life_ffi", "writer_waits")
+fn writer_waits(group: Int) -> Bool
 
 @external(erlang, "relay_child_life_ffi", "exits_within")
 fn exits_within(vm: Port, ms: Int) -> Bool
@@ -81,7 +81,7 @@ fn ask(peer: client.Client, bytes: Int) -> Nil {
 fn start_stuck(config: client.Config) -> #(client.Client, Int) {
   let #(peer, group) = start(client.with_timeout(config, duration.seconds(30)))
   ask(peer, 1_000_000)
-  assert wait_until(50, fn() { unwritten(group) > 0 })
+  assert wait_until(50, fn() { writer_waits(group) })
   #(peer, group)
 }
 
