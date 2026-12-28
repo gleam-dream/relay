@@ -1,5 +1,5 @@
 name = "relay"
-version = "0.5.1"
+version = "0.6.0"
 target = "erlang"
 gleam = ">= 1.18.0"
 internal_modules = ["relay/internal", "relay/internal/*"]
@@ -8,7 +8,7 @@ description = "A Gleam MCP server and client for the frozen 2026-07-28 revision,
 repository = { type = "github", user = "gleam-dream", repo = "relay" }
 
 [[documentation.pages]]
-title = "Migrating from 0.2 to 0.3"
+title = "Migration guide"
 path = "migration.html"
 source = "docs/MIGRATION.md"
 
@@ -19,7 +19,7 @@ gleam_http = ">= 4.4.0 and < 5.0.0"
 gleam_erlang = ">= 1.0.0 and < 2.0.0"
 gleam_otp = ">= 1.0.0 and < 2.0.0"
 gleam_time = ">= 1.11.0 and < 2.0.0"
-json_blueprint = { git = "https://github.com/gleam-dream/json_blueprint.git", ref = "eaa917af85549a0c1355d91013c1198386cf2b99" }
+json_blueprint = ">= 5.0.0 and < 6.0.0"
 sinal = ">= 0.2.0 and < 0.4.0"
 http_gun = ">= 0.4.0 and < 0.6.0"
 # Streaming uses mist's public `chunked` API. Two optional helpers in
