@@ -1,13 +1,10 @@
 # Relay
 
-> **Relay 0.3.0 is a breaking release.** Read the [migration guide](https://github.com/gleam-dream/relay/blob/main/docs/MIGRATION.md) before you upgrade from 0.2.
+> **Relay 0.6.0 is a breaking release.** Read the [changelog](https://github.com/gleam-dream/relay/blob/main/CHANGELOG.md) before you upgrade from 0.5, and the [migration guide](https://github.com/gleam-dream/relay/blob/main/docs/MIGRATION.md) for the steps.
 >
-> - A stdio server's VM must start with `-noinput`, and `stdio.Config` is a record with `runtime`, `write_timeout` and `max_unframed_bytes` (standard input not yet framed is bounded, 4 MiB by default).
-> - A stdio child launched by the client gets an allow-listed environment; add variables with `client.with_environment`.
-> - Invalid tool arguments return a tool error (`ToolFailed`) with the failing path instead of JSON-RPC `-32602`; a message your input codec wrote goes only to the `arguments_rejected` telemetry event, never to the caller.
-> - Over HTTP, `next_notification`'s `Ok(None)` means only that the wait ended, and a `listen` stream ends at the listen timeout (1 h); ordinary calls keep the 30 s request timeout.
-> - `http.stop` returns only after the listening socket has closed.
-> - Depend on `json_blueprint >= 3.0.0 and < 4.0.0`; Relay now uses `sinal` 0.2 and `http_gun` 0.4.
+> - Depend on `json_blueprint >= 5.0.0 and < 6.0.0`.
+> - `client.Reason` has two new reasons, `DeadlinePassed` and `ClientClosed`. They say that the client itself has ended, so `is_retryable` is `False` for both.
+> - An invalid header annotation stops the definition of the tool.
 
 [![CI](https://github.com/gleam-dream/relay/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/gleam-dream/relay/actions/workflows/ci.yml)
 [![relay on Hex](https://img.shields.io/hexpm/v/relay?label=Hex%3A%20relay)](https://hex.pm/packages/relay)
@@ -38,20 +35,17 @@ Use Relay to expose typed Gleam operations to MCP peers or call an MCP server wi
 Add Relay and JSON Blueprint from Hex; add Sinal or HTTP Gun directly when your application imports their modules or types.
 
 ```sh
-gleam add relay json_blueprint@4
+gleam add relay json_blueprint@5
 ```
 
-The examples below are for the next release of Relay, which moves to the next major
-version of JSON Blueprint. For the released version, follow the
-[README of Relay 0.5.1](https://github.com/gleam-dream/relay/blob/v0.5.1/README.md).
-
+Relay 0.6 requires JSON Blueprint 5.x (`>= 5.0.0 and < 6.0.0`);
 Relay 0.5 requires JSON Blueprint 4.x (`>= 4.0.0 and < 5.0.0`);
 Relay 0.3 and 0.4 require JSON Blueprint 3.x (`>= 3.0.0 and < 4.0.0`).
 Relay 0.3 requires Sinal 0.2
 (`>= 0.2.0 and < 0.3.0`) and HTTP Gun 0.4 (`>= 0.4.0 and < 0.5.0`). From Relay
 0.3.1 it also accepts Sinal 0.3 (`>= 0.2.0 and < 0.4.0`); an application on
 Sinal 0.3 also needs HTTP Gun 0.4.1 or later, because HTTP Gun 0.4.0 requires
-Sinal below 0.3.0. Releases after Relay 0.5 also accept HTTP Gun 0.5
+Sinal below 0.3.0. From Relay 0.5.1 it also accepts HTTP Gun 0.5
 (`>= 0.4.0 and < 0.6.0`).
 
 Use Gleam `>= 1.18.0` with the Erlang target. Commit `gleam.toml` and
@@ -192,7 +186,7 @@ This section states only what Relay copies between processes.
 
 ## Learn more
 
-- [Migrating from 0.2 to 0.3](https://github.com/gleam-dream/relay/blob/main/docs/MIGRATION.md)
+- [Migration guide](https://github.com/gleam-dream/relay/blob/main/docs/MIGRATION.md)
 - [Runnable usage recipes](https://github.com/gleam-dream/relay/blob/main/examples/relay_usage/README.md)
 - [Public API modules](https://github.com/gleam-dream/relay/tree/main/src/relay): `tool`, `server`, `http`, `stdio`, `client`, and `authorization`
 - [Design and contracts](https://github.com/gleam-dream/relay/blob/main/docs/design/design-layer.pdf)
