@@ -642,7 +642,7 @@ end_launcher(Port, EndShell, Until) ->
                 case EndShell(OsPid, Left) of
                     ok -> ok;
                     error ->
-                        timer:sleep(100),
+                        timer:sleep(max(0, min(100, Until - monotonic_time_ms()))),
                         end_launcher(Port, EndShell, Until)
                 end;
             _ ->
