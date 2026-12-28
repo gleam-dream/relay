@@ -10,12 +10,18 @@ import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{None}
+import gleam/result
 import gleam/string
 import gleam/time/duration
+import gleam/time/timestamp
 import relay/client
 
 @external(erlang, "relay_child_life_ffi", "groups")
 fn groups() -> List(Int)
+
+/// Whether the program with this process id runs.
+@external(erlang, "relay_child_life_ffi", "runs")
+fn runs(id: Int) -> Bool
 
 @external(erlang, "relay_child_life_ffi", "alive")
 fn alive(group: Int) -> Bool
@@ -216,7 +222,7 @@ pub fn close_without_ports() -> Nil {
 
 /// The launcher is a shell script, and its own names are not the child's.
 pub fn the_child_gets_every_variable_as_it_was_given_test() -> Nil {
-  let done = "build/child-life-" <> int.to_string(monotonic_ms())
+  let done = new_file()
   let given = [#("grace", "g"), #("force", "f"), #("sleep", "s"), #("id", "i")]
   let #(peer, _) =
     client.stdio("/bin/sh", [
@@ -228,6 +234,51 @@ pub fn the_child_gets_every_variable_as_it_was_given_test() -> Nil {
     |> start
   assert wait_until(25, fn() { read_file(done) == Ok("g f s i\n") })
   client.close(peer)
+}
+
+/// Bash as `/bin/sh` takes its options from this variable. Job control would put
+/// the child in a group of its own. `errexit` would keep what a failed child
+/// leaves behind for the whole grace.
+pub fn shell_options_for_the_child_do_not_reach_the_launcher_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
+  use <- seconds(20)
+  let start_with = fn(options, grace, script) {
+    let id = new_file()
+    let #(peer, _) =
+      client.stdio("/bin/sh", ["-c", script, id])
+      |> client.with_environment([#("SHELLOPTS", options)])
+      |> client.with_exit_grace(duration.seconds(grace))
+      |> start
+    assert wait_until(25, fn() { result.is_ok(written_id(id)) })
+    let assert Ok(id) = written_id(id)
+    #(peer, id)
+  }
+  let #(hanging, hanging_id) =
+    start_with("monitor", 1, "echo $$ >\"$0\"; exec sleep 60")
+  let #(failing, left_id) =
+    start_with("errexit", 60, "sleep 60 & echo $! >\"$0\"; sleep 1; exit 3")
+  assert runs(hanging_id) && runs(left_id)
+  close(hanging)
+  assert wait_until(40, fn() { !runs(hanging_id) && !runs(left_id) })
+  client.close(failing)
+}
+
+/// A file that no other run has written.
+fn new_file() -> String {
+  let #(seconds, nanoseconds) =
+    timestamp.to_unix_seconds_and_nanoseconds(timestamp.system_time())
+  string.join(
+    ["build/child-life", int.to_string(seconds), int.to_string(nanoseconds)],
+    "-",
+  )
+}
+
+fn written_id(file: String) -> Result(Int, Nil) {
+  use text <- result.try(result.replace_error(read_file(file), Nil))
+  int.parse(string.trim(text))
 }
 
 /// Runs in a VM of its own.
@@ -258,7 +309,7 @@ pub fn a_child_that_exits_leaves_nothing_behind_test_() -> #(
 /// A child that behaves gets its time, and one that hangs gets no more.
 pub fn the_exit_grace_is_a_setting_test_() -> #(Atom, Int, fn() -> Nil) {
   use <- seconds(30)
-  let done = "build/child-life-" <> int.to_string(monotonic_ms())
+  let done = new_file()
   let grace = client.with_exit_grace(_, duration.milliseconds(1500))
   let #(hanging, hanging_group) = start(grace(shell(hangs)))
   let #(finishing, finishing_group) =

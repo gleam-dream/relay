@@ -46,7 +46,10 @@ pub type Command {
 // gone. Its arguments are the path of `sleep`, the seconds before TERM, the
 // seconds from TERM to KILL, and the command with its arguments. These are
 // never read as shell text. The launcher sets no variable that the command
-// could see, because that would replace one that the command was given.
+// could see, because that would replace one that the command was given. Bash as
+// `/bin/sh` takes its own options from the variable `SHELLOPTS`. `set` turns off
+// two: job control, which gives each part a group of its own, and `errexit`, which
+// ends the second part with a failed command.
 //
 // Erlang starts each program as the leader of its own process group. The
 // launcher, the command and all that the command starts share that group, and
@@ -65,6 +68,7 @@ pub type Command {
 // so `ended` reads the state of the parent too. macOS always waits.
 const launcher =
   "
+set +em
 (
   ended() {
     read -r id name state rest <\"/proc/$PPID/stat\" && [ \"$state\" = Z ]

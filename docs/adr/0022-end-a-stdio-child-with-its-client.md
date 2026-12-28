@@ -15,7 +15,8 @@ In the first two cases the child gets time to finish: ten seconds, or what
 `client.with_exit_grace` says. Then its process group gets `TERM`, and two
 seconds later `KILL`. In the last case `TERM` goes out at once.
 
-`client.close` returns once the launcher knows, which takes a few milliseconds.
+`client.close` returns once the launcher knows, which takes a few milliseconds,
+or up to five seconds when the system can start no program.
 It never waits for the child.
 
 The command and its arguments are passed to the script as arguments. They are
@@ -68,6 +69,7 @@ launcher therefore reads the state of the parent from `/proc`, where there is on
   one second until the launcher looks, ten seconds of grace, and two until `KILL`.
 - The child sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`. The
   launcher sets none of its own, so it replaces no variable that the child was given.
+  One exception: where `/bin/sh` is Bash, it rewrites `SHELLOPTS`.
 - When the system can start no program for the whole five seconds after `close`, a
   child that does not watch its input stays until the VM ends.
 - An executable text file without a `#!` line now runs as a shell script. Before,

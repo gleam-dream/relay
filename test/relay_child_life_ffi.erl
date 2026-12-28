@@ -1,6 +1,6 @@
 %% Operating-system processes, as the child life tests see them.
 -module(relay_child_life_ffi).
--export([groups/0, alive/1, writer_waits/1, exits_within/2, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0, take_all_ports/1]).
+-export([groups/0, alive/1, runs/1, writer_waits/1, exits_within/2, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0, take_all_ports/1]).
 
 %% Erlang starts each program as the leader of a process group of its own, so
 %% the program's id is also the id of the group that holds all it started.
@@ -13,6 +13,9 @@ groups() ->
 %% Whether any process of this group is left.
 alive(Group) ->
     os:cmd("kill -0 -" ++ integer_to_list(Group) ++ " 2>/dev/null && echo yes") =/= "".
+
+runs(Id) ->
+    os:cmd("kill -0 " ++ integer_to_list(Id) ++ " 2>/dev/null && echo yes") =/= "".
 
 %% Whether the process that writes to this child is suspended by its full pipe.
 %% The process that owns the port started the writer.
