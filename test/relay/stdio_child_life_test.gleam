@@ -222,6 +222,33 @@ pub fn close_without_ports() -> Nil {
   process.sleep_forever()
 }
 
+/// When no program can be started at all, `close` gives up after five seconds.
+/// The child then gets its time to finish once the VM has ended.
+pub fn a_close_that_reaches_nobody_returns_after_five_seconds_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
+  use <- seconds(40)
+  let vm = start_vm("close_without_ports_and_halt")
+  let assert [group] = vm_groups(vm)
+  assert !exits_within(vm, 4000)
+  assert exits_within(vm, 3000)
+  assert wait_until_gone(group, 25)
+}
+
+/// Runs in a VM of its own, which ends once `close` has returned.
+pub fn close_without_ports_and_halt() -> Nil {
+  let #(peer, _) =
+    shell(hangs)
+    |> client.with_exit_grace(duration.seconds(1))
+    |> start
+  tell_groups()
+  take_all_ports(60_000)
+  client.close(peer)
+  halt()
+}
+
 /// A VM that ignores HUP, as one started with `nohup` does, starts programs that
 /// ignore it too. The close still reaches the launcher.
 pub fn a_vm_that_ignores_hup_ends_its_child_test_() -> #(Atom, Int, fn() -> Nil) {

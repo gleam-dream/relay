@@ -101,6 +101,8 @@ launcher therefore reads the state of the parent from `/proc`, where there is on
   `nohup` does.
 - `a_vm_without_free_ports_ends_its_child_test_` closes one in a VM that can start
   no program for a second.
+- `a_close_that_reaches_nobody_returns_after_five_seconds_test_` closes one in a VM
+  that can start no program at all.
 - `a_close_after_the_child_exits_returns_at_once_test_` closes one whose child has
   exited and left a program behind.
 - `a_child_that_exits_leaves_nothing_behind_test_` covers the child that exits, and
