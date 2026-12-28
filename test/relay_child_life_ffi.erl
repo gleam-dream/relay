@@ -1,6 +1,6 @@
 %% Operating-system processes, as the child life tests see them.
 -module(relay_child_life_ffi).
--export([groups/0, alive/1, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0]).
+-export([groups/0, alive/1, unwritten/1, exits_within/2, start_vm/1, vm_groups/1, kill_vm/1, tell_groups/0]).
 
 %% Erlang starts each program as the leader of a process group of its own, so
 %% the program's id is also the id of the group that holds all it started.
@@ -13,6 +13,14 @@ groups() ->
 %% Whether any process of this group is left.
 alive(Group) ->
     os:cmd("kill -0 -" ++ integer_to_list(Group) ++ " 2>/dev/null && echo yes") =/= "".
+
+unwritten(Group) ->
+    [Port] = [Port || Port <- erlang:ports(), erlang:port_info(Port, os_pid) =:= {os_pid, Group}],
+    {queue_size, Size} = erlang:port_info(Port, queue_size),
+    Size.
+
+exits_within(Port, Ms) ->
+    receive {Port, {exit_status, _}} -> true after Ms -> false end.
 
 %% Runs Function of the test module in a VM of its own.
 start_vm(Function) ->

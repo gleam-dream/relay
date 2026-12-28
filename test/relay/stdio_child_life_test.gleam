@@ -20,6 +20,16 @@ fn groups() -> List(Int)
 @external(erlang, "relay_child_life_ffi", "alive")
 fn alive(group: Int) -> Bool
 
+/// How many bytes for this child its pipe has not taken.
+@external(erlang, "relay_child_life_ffi", "unwritten")
+fn unwritten(group: Int) -> Int
+
+@external(erlang, "relay_child_life_ffi", "exits_within")
+fn exits_within(vm: Port, ms: Int) -> Bool
+
+@external(erlang, "erlang", "halt")
+fn halt() -> Nil
+
 @external(erlang, "relay_child_life_ffi", "start_vm")
 fn start_vm(function: String) -> Port
 
@@ -59,14 +69,19 @@ fn start(config: client.Config) -> #(client.Client, Int) {
   #(peer, group)
 }
 
-/// Starts this child and sends it a request that no pipe can hold.
+/// Sends a request of this size to a child that reads nothing.
+fn ask(peer: client.Client, bytes: Int) -> Nil {
+  let big = [#("big", json.string(string.repeat("x", bytes)))]
+  process.spawn_unlinked(fn() { client.call_raw(peer, "tools/list", None, big) })
+  Nil
+}
+
+/// Starts this child and sends it a request that no pipe can hold. When this
+/// returns, the write waits for the child.
 fn start_stuck(config: client.Config) -> #(client.Client, Int) {
   let #(peer, group) = start(client.with_timeout(config, duration.seconds(30)))
-  let big = [#("big", json.string(string.repeat("x", 1_000_000)))]
-  let _ =
-    process.spawn_unlinked(fn() {
-      client.call_raw(peer, "tools/list", None, big)
-    })
+  ask(peer, 1_000_000)
+  assert wait_until(50, fn() { unwritten(group) > 0 })
   #(peer, group)
 }
 
@@ -81,18 +96,23 @@ fn seconds(count: Int, test_: fn() -> Nil) -> #(Atom, Int, fn() -> Nil) {
 }
 
 fn wait_until_gone(group: Int, tries: Int) -> Bool {
-  case alive(group), tries {
-    False, _ -> True
-    True, 0 -> False
-    True, _ -> {
+  wait_until(tries, fn() { !alive(group) })
+}
+
+/// Looks five times a second.
+fn wait_until(tries: Int, holds: fn() -> Bool) -> Bool {
+  case holds(), tries {
+    True, _ -> True
+    False, 0 -> False
+    False, _ -> {
       process.sleep(200)
-      wait_until_gone(group, tries - 1)
+      wait_until(tries - 1, holds)
     }
   }
 }
 
 /// All with the default limits, side by side, because each takes its time.
-pub fn nothing_outlives_its_client_test_() {
+pub fn nothing_outlives_its_client_test_() -> #(Atom, Int, fn() -> Nil) {
   use <- seconds(90)
   let #(hanging, hanging_group) = start(shell(hangs))
   let #(parent, parent_group) = start(shell(grandchild))
@@ -120,13 +140,60 @@ pub fn nothing_outlives_its_client_test_() {
 pub fn hold_children() -> Nil {
   let _ = start(shell(grandchild))
   let _ = start_stuck(shell(grandchild))
-  // The request is on its way before anybody can end this VM.
-  process.sleep(500)
   tell_groups()
   process.sleep_forever()
 }
 
-pub fn a_child_that_exits_leaves_nothing_behind_test_() {
+/// The child ends however much of a request the pipe has taken.
+pub fn a_request_of_any_size_does_not_keep_the_child_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
+  use <- seconds(30)
+  let sizes = [10, 20_000, 70_000, 100_000, 150_000, 200_000, 260_000, 400_000]
+  let children =
+    list.map(sizes, fn(size) {
+      let #(peer, group) =
+        shell(hangs)
+        |> client.with_exit_grace(duration.seconds(1))
+        |> client.with_timeout(duration.seconds(30))
+        |> start
+      ask(peer, size)
+      #(size, peer, group)
+    })
+  process.sleep(1000)
+  list.each(children, fn(child) { close(child.1) })
+  process.sleep(7000)
+  let left = list.filter(children, fn(child) { alive(child.2) })
+  assert list.map(left, fn(child) { child.0 }) == []
+}
+
+/// Closing the client first bounds the end of a VM whose child reads nothing.
+pub fn a_vm_ends_after_close_test_() -> #(Atom, Int, fn() -> Nil) {
+  use <- seconds(40)
+  let vm = start_vm("close_and_halt")
+  let assert [group] = vm_groups(vm)
+  assert exits_within(vm, 9000)
+  assert wait_until_gone(group, 25)
+}
+
+/// Runs in a VM of its own.
+pub fn close_and_halt() -> Nil {
+  let #(peer, _) =
+    shell(hangs)
+    |> client.with_exit_grace(duration.seconds(1))
+    |> start_stuck
+  tell_groups()
+  client.close(peer)
+  halt()
+}
+
+pub fn a_child_that_exits_leaves_nothing_behind_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
   use <- seconds(30)
   let #(peer, group) = start(shell(leaves))
   assert alive(group)
@@ -137,7 +204,7 @@ pub fn a_child_that_exits_leaves_nothing_behind_test_() {
 }
 
 /// A child that behaves gets its time, and one that hangs gets no more.
-pub fn the_exit_grace_is_a_setting_test_() {
+pub fn the_exit_grace_is_a_setting_test_() -> #(Atom, Int, fn() -> Nil) {
   use <- seconds(30)
   let done = "build/child-life-" <> int.to_string(monotonic_ms())
   let grace = client.with_exit_grace(_, duration.milliseconds(1500))
@@ -150,13 +217,33 @@ pub fn the_exit_grace_is_a_setting_test_() {
     ])
     |> grace
     |> start
+  // This one ends with its input, so nothing of it stays for the ten seconds.
+  let #(quick, quick_group) = start(shell("cat >/dev/null"))
+  close(quick)
   close(hanging)
   close(finishing)
-  process.sleep(1000)
-  assert alive(hanging_group)
+  assert wait_until_gone(quick_group, 20)
   assert wait_until_gone(hanging_group, 25)
   assert wait_until_gone(finishing_group, 25)
   assert read_file(done) == Ok("finished\n")
+}
+
+/// A server may stop reading and still finish its work.
+pub fn a_child_that_closes_its_input_goes_on_test_() -> #(
+  Atom,
+  Int,
+  fn() -> Nil,
+) {
+  use <- seconds(30)
+  let #(peer, group) =
+    shell("exec <&-; exec sleep 60")
+    |> client.with_exit_grace(duration.seconds(1))
+    |> start
+  ask(peer, 100_000)
+  process.sleep(6000)
+  assert alive(group)
+  close(peer)
+  assert wait_until_gone(group, 30)
 }
 
 /// Answers each request with its own arguments, in an error message.
@@ -169,7 +256,7 @@ for line in sys.stdin:
     print(json.dumps(answer), flush=True)
 "
 
-pub fn arguments_are_never_shell_text_test() {
+pub fn arguments_are_never_shell_text_test() -> Nil {
   let arguments = ["", "two words", "$(exit 1)", "a'b\"c", "*", "-e", "x;y\nz"]
   let assert Ok(peer) =
     client.stdio("python3", ["-c", tells_arguments, ..arguments])
@@ -180,7 +267,7 @@ pub fn arguments_are_never_shell_text_test() {
   client.close(peer)
 }
 
-pub fn a_file_that_nobody_may_execute_is_refused_test() {
+pub fn a_file_that_nobody_may_execute_is_refused_test() -> Nil {
   let assert Error(error) =
     client.stdio("./test/fixtures/stdio/scripted-peer.py", [])
     |> client.connect

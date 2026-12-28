@@ -31,55 +31,46 @@ pub type FromChild {
 }
 
 /// What to launch: the executable, its arguments, and the variables added
-/// to the child's allow-listed environment. `exit_grace_ms` is how long it may
-/// run once its input has ended.
+/// to the child's allow-listed environment. `exit_grace` is how many seconds it
+/// may run once its input has ended.
 pub type Command {
   Command(
     executable: String,
     arguments: List(String),
     environment: List(#(String, String)),
-    exit_grace_ms: Int,
+    exit_grace: Int,
   )
 }
 
 // Runs a command and ends its whole process group with it, or once Relay is
 // gone. Its arguments are the seconds before TERM, the seconds from TERM to
-// KILL, the paths of `cat` and `sleep`, and the command with its arguments.
-// These are never read as shell text.
+// KILL, the path of `sleep`, and the command with its arguments. These are
+// never read as shell text.
 //
 // Erlang starts each program as the leader of its own process group. The
 // launcher, the command and all that the command starts share that group, and
-// signals go to group 0, the sender's own. So no process id is needed, and no
-// signal can reach another program. KILL always comes last, whoever has left by
-// then.
+// signals go to group 0, the sender's own. So the launcher needs no process id,
+// and its signals cannot reach another program. KILL always comes last, whoever
+// has left by then.
 //
-// Three things end the group. The first part of the pipeline copies the input
-// and sees it end. The loop sees that `erl_child_setup`, the parent, went with
-// the VM, or that Relay ended this shell because unread bytes hide the end of
-// the input. The last part sees the command exit; it ends the shell, whose exit
-// Relay sees.
+// The command reads its input itself, and the launcher never touches it. A full
+// pipe therefore hides nothing. The first part watches two processes: the
+// parent, `erl_child_setup`, which goes with the VM, and this shell, which Relay
+// ends when the client closes. The second part waits for the command, also after
+// that. When the command exits, it ends what is left at once.
 const launcher =
   "
-grace=$1 force=$2 cat=$3 sleep=$4
-shift 4
-finish() {
+grace=$1 force=$2 sleep=$3
+shift 3
+(
+  while kill -0 \"$PPID\" && kill -0 \"$$\"; do \"$sleep\" 1; done
   trap '' TERM
   \"$sleep\" \"$grace\"
   kill -TERM 0
   \"$sleep\" \"$force\"
   kill -KILL 0
-}
-exec 3<&0 </dev/null
+) </dev/null >/dev/null 2>&1 &
 (
-  while kill -0 \"$PPID\" && kill -0 \"$$\"; do \"$sleep\" 1; done
-  finish
-) 3<&- >/dev/null 2>&1 &
-{
-  \"$cat\" <&3
-  exec 3<&- >&- 2>&-
-  finish
-} | {
-  exec 3<&-
   \"$@\"
   trap '' TERM
   (
@@ -87,7 +78,8 @@ exec 3<&0 </dev/null
     kill -KILL 0
   ) </dev/null >/dev/null 2>&1 &
   kill -TERM 0
-}
+)
+:
 "
 
 const force_after_seconds = 2
@@ -128,11 +120,9 @@ pub fn connect(
     max_waiting: Some(max_pending),
     timeout_ms: timeout_ms,
     open: fn(output) {
-      let Command(executable:, arguments:, environment:, exit_grace_ms:) =
+      let Command(executable:, arguments:, environment:, exit_grace:) =
         command()
-      // A shell's `sleep` need not know fractions, so the grace rounds up.
-      let grace = { int.max(0, exit_grace_ms) + 999 } / 1000
-      let launcher = #(launcher, grace, force_after_seconds)
+      let launcher = #(launcher, int.max(0, exit_grace), force_after_seconds)
       start_port(executable, arguments, environment, launcher, output)
       |> result.map(link(_, max_frame_bytes, rejected))
       |> result.replace_error(Nil)

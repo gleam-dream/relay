@@ -304,22 +304,22 @@ fn unbracket(host: String) -> String {
 /// text.
 ///
 /// The child ends with its client, and so does everything it started: after
-/// `close`, after the process that connected exits, and also when this VM is
-/// killed. It gets time to finish first (`with_exit_grace`). When the child
-/// exits by itself, what it left running is ended too. For this, Relay starts
-/// the child through a small fixed `/bin/sh` script. Each child therefore has
-/// three or four small helper processes, one of which runs `sleep` every second,
-/// and sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`.
+/// `close`, after the process that connected crashes or is killed, and also when
+/// this VM is killed. It gets time to finish first (`with_exit_grace`). When the
+/// child exits by itself, what it left running is ended too. For this, Relay
+/// starts the child through a small fixed `/bin/sh` script. Each child therefore
+/// has four small helper processes, one of which runs `sleep` every second, and
+/// sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`.
 ///
 /// This does not cover:
 ///
 /// - a program that leaves the process group of the child, as a daemon does;
-/// - Windows, and a system without `/bin/sh`, `cat` or `sleep`. There the
+/// - Windows, and a system without `/bin/sh` or `sleep`. There the
 ///   executable is started by itself, and only its input ends. A child that
 ///   ignores that, and what it started, can keep running;
 /// - the end of a VM with `halt` or `init:stop` while a child does not read a
 ///   large request. The VM waits until the child ends. Close the client first,
-///   and the wait is at most the exit grace and three seconds.
+///   and the wait is at most the exit grace and four seconds.
 ///
 /// The child does not inherit this VM's environment. It receives only the
 /// variables a program needs to run (`HOME`, `LOGNAME`, `PATH`, `SHELL`,
@@ -454,7 +454,7 @@ pub fn with_max_pending_calls(config: Config, count: Int) -> Config {
 /// How long a stdio child may run once its input has ended, which `close`
 /// does. After that, the child and what it started are asked to stop with
 /// `TERM`, and two seconds later they are ended with `KILL`. The time is
-/// rounded up to whole seconds. Give a server more when it finishes calls that
+/// rounded up to whole seconds, and can be a second longer. Give a server more when it finishes calls that
 /// take longer than this. It has no effect on Windows; see `stdio`.
 pub fn with_exit_grace(config: Config, grace: Duration) -> Config {
   Config(..config, exit_grace: grace)
@@ -867,6 +867,14 @@ fn ms(value: Duration) -> Int {
   duration.to_milliseconds(value)
 }
 
+// Rounded up, because a shell's `sleep` need not know fractions.
+fn whole_seconds(value: Duration) -> Int {
+  case duration.to_seconds_and_nanoseconds(value) {
+    #(seconds, 0) -> seconds
+    #(seconds, _) -> seconds + 1
+  }
+}
+
 // An error before any call has no request to join: it carries a fresh
 // correlation that no server saw.
 fn config_error(field: ConfigField) -> Error {
@@ -953,7 +961,7 @@ pub fn connect(config: Config) -> Result(Client, Error) {
 /// acquisition, and with `MaybeSent` once the request was dispatched; an
 /// acknowledged stdio or in-process stream says `Completed`. Over
 /// HTTP its connection closes, which cancels it on the server; over stdio the
-/// input of the child ends, and the child may run for up to about 12 seconds
+/// input of the child ends, and the child may run for up to about 13 seconds
 /// more (`with_exit_grace`), so a new client can overlap with the old child;
 /// in process its handler is cancelled and keeps the runtime's cancellation
 /// grace.
@@ -1647,7 +1655,7 @@ fn stdio_peer(
         executable:,
         arguments:,
         environment: config.environment(),
-        exit_grace_ms: ms(config.exit_grace),
+        exit_grace: whole_seconds(config.exit_grace),
       )
     },
     timeout_ms: ms(config.connect_timeout),

@@ -16,8 +16,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   everything it started.** Before, a program that ignored the end of its input
   kept running after `client.close`, and after the application was killed.
   - After `client.close` the child has 10 seconds to finish. Then it gets `TERM`,
-    and 2 seconds later `KILL`. `close` still returns at once, so a new client can
-    overlap with the old child for about 12 seconds.
+    and 2 seconds later `KILL`. `close` does not wait for this, so a new client
+    can overlap with the old child for about 13 seconds.
   - **If your server needs longer to finish, raise the time:**
 
     ```gleam
@@ -32,13 +32,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   - When a child exits by itself, what it left running is ended too. A program
     that must live on has to leave the process group, as a daemon does.
   - Relay starts the child through a small fixed `/bin/sh` script, never reading
-    the command as shell text. Each child has three or four small helper
+    the command as shell text. Each child has four small helper
     processes and sees the extra variables `PWD`, `SHLVL` and, on some systems,
     `_`.
-  - The script passes requests on, so more of a request fits on its way to a
-    child that reads nothing. A request that times out there can now fail with
-    `MaybeSent` where it said `NotSent`, for example one of 300 kB on Linux.
-  - On Windows, and without `/bin/sh`, `cat` or `sleep`, nothing changes.
+  - On Windows, and without `/bin/sh` or `sleep`, nothing changes.
 
 ## 0.6.0
 

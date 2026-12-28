@@ -540,11 +540,9 @@ start_stdio_client_port(CmdBin, ArgsList, Added, Launcher, GleamSubject) ->
 %% that nobody may execute, because `open_port` refuses it and a shell does not.
 launched(Executable, Args, {Script, Grace, Force}) ->
     Shell = "/bin/sh",
-    Cat = os:find_executable("cat"),
     Sleep = os:find_executable("sleep"),
     Usable = element(1, os:type()) =:= unix
         andalso filelib:is_regular(Shell)
-        andalso Cat =/= false
         andalso Sleep =/= false
         andalso os:find_executable(Executable) =/= false,
     case Usable of
@@ -553,7 +551,7 @@ launched(Executable, Args, {Script, Grace, Force}) ->
         true ->
             {Shell,
              ["-c", binary_to_list(Script), "relay-launcher",
-              integer_to_list(Grace), integer_to_list(Force), Cat, Sleep,
+              integer_to_list(Grace), integer_to_list(Force), Sleep,
               Executable | Args],
              fun(OsPid) -> hang_up(Shell, OsPid) end}
     end.
@@ -607,21 +605,22 @@ client_port_loop(Port, GleamSubject, ParentMon, Writer, Hangup) ->
             close_client_port(Port, Writer, Hangup)
     end.
 
-%% Bytes that the pipe has not taken keep it open after the port is closed, so
-%% the launcher would not see its input end. Then its shell is ended instead.
-%% The id cannot name another program: it is also the id of the process group,
-%% and the launcher's copy of the input, which waits on the pipe, is in it. The
-%% writer goes first, so that no bytes arrive after the look.
+%% The launcher ends the child once its shell is gone, so the shell is ended
+%% first. Its id cannot name another program here. It is also the id of the
+%% process group, and that group stays for two seconds after the shell has ended
+%% by itself; by then its exit status is here.
 close_client_port(Port, Writer, Hangup) ->
     WriterMon = erlang:monitor(process, Writer),
     exit(Writer, kill),
     receive {'DOWN', WriterMon, process, _, _} -> ok end,
-    Unwritten = erlang:port_info(Port, queue_size),
-    Id = erlang:port_info(Port, os_pid),
-    try erlang:port_close(Port) catch _:_ -> ok end,
-    case {Unwritten, Id} of
-        {{queue_size, Size}, {os_pid, OsPid}} when Size > 0 -> Hangup(OsPid);
-        _ -> ok
+    receive
+        {Port, {exit_status, _}} -> ok
+    after 0 ->
+        case erlang:port_info(Port, os_pid) of
+            {os_pid, OsPid} -> Hangup(OsPid);
+            undefined -> ok
+        end,
+        try erlang:port_close(Port) catch _:_ -> ok end
     end.
 
 %% A command to a port whose child does not read suspends its caller, until
@@ -657,9 +656,12 @@ send_stdio_client_notification(Pid, Bytes) ->
     Pid ! {notification, Bytes},
     nil.
 
+%% Waits until the launcher was told, so that the VM may stop at once. That is a
+%% few milliseconds, and never a wait for the child.
 close_stdio_client_port(Pid) ->
+    Monitor = erlang:monitor(process, Pid),
     Pid ! close,
-    nil.
+    receive {'DOWN', Monitor, process, _, _} -> nil end.
 
 printable(Bin) when is_binary(Bin) -> Bin;
 printable(Term) -> unicode:characters_to_binary(io_lib:format("~p", [Term])).

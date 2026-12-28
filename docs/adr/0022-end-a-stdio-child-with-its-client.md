@@ -7,7 +7,7 @@
 Relay starts a stdio child through a small fixed `/bin/sh` script, the
 launcher. The launcher ends the child and everything the child started when:
 
-- the input ends, because the client was closed or its owner is gone;
+- the client was closed, or its owner is gone;
 - the VM is gone, however it ended;
 - the child exits by itself and leaves programs behind.
 
@@ -15,7 +15,8 @@ In the first two cases the child gets time to finish: ten seconds, or what
 `client.with_exit_grace` says. Then its process group gets `TERM`, and two
 seconds later `KILL`. In the last case `TERM` goes out at once.
 
-`client.close` returns at once and does not wait for any of this.
+`client.close` returns once the launcher knows, which takes a few milliseconds.
+It never waits for the child.
 
 The command and its arguments are passed to the script as arguments. They are
 never read as shell text. This keeps the reason for the older rule that a child
@@ -34,30 +35,40 @@ did not watch its input stayed for good, and with it all it had started.
 Relay cannot do this from inside the VM: a VM that is killed does nothing more.
 Something outside must watch.
 
+The launcher watches two processes and not the input. One is the parent, which
+goes with the VM. The other is the launcher's own shell, which Relay ends when the
+client closes. The child reads its input itself. A part of the launcher that
+Relay does not end waits for the child, and cleans up as soon as it exits.
+
 Erlang makes each program the leader of a process group of its own. The launcher
-signals its own group, so it needs no process id, and no signal can reach another
-program. There is one exception. Bytes that the pipe has not taken keep it open,
-and hide the end of the input. Relay then ends the launcher's shell by its id.
-That id is also the id of the group, and the copier that waits on the full pipe is
-still in the group, so the system cannot give the id to another program.
+signals its own group, so it needs no process id, and those signals cannot reach
+another program. Relay's signal to the shell does use a process id, which is also
+the id of the group. When the child exits by itself, the group stays for two more
+seconds. By then Relay has read the exit status and sends no signal.
+
+## Rejected
+
+- Copy the input with `cat` and see it end. A copier that waits for a child which
+  reads nothing does not see the end. A request of 70 to 150 kB on macOS then kept
+  the child for good, because Erlang had nothing left to write and saw no problem.
+- A launcher in C needs a build for each platform.
+- A script in `priv` would be missing in an escript, so the text is part of the
+  module.
 
 ## Consequences
 
-- Each child has three or four small helper processes, one of which runs `sleep`
-  every second, and each request is copied once more.
-- After `close` the old child can run beside a new one for about 12 seconds, or
-  a second longer when a request was stuck in the pipe.
+- Each child has four small helper processes, one of which runs `sleep` every
+  second. They end within two seconds of the child.
+- After `close` the old child can run beside a new one for about 13 seconds: up to
+  one second until the launcher looks, ten seconds of grace, and two until `KILL`.
 - The child sees the extra variables `PWD`, `SHLVL` and, on some systems, `_`.
 - An executable text file without a `#!` line now runs as a shell script. Before,
   it could not be started.
 - A program that leaves the process group, as a daemon does, is not reached.
-- On Windows, and without `/bin/sh`, `cat` or `sleep`, the program is started
-  by itself as before.
+- On Windows, and without `/bin/sh` or `sleep`, the program is started by itself as
+  before.
 - When the VM ends with `halt` or `init:stop` while a request is stuck in the
   pipe, it waits until the child ends. Closing the client first bounds that wait.
-
-A launcher in C would need a build for each platform. A script in `priv` would be
-missing in an escript, so the text is part of the module.
 
 ## Verification
 
@@ -65,7 +76,11 @@ missing in an escript, so the text is part of the module.
   that ignores its input, one whose own child ignores `TERM`, and one with a
   request stuck in the pipe, and it kills a VM that has the last two. All still
   run after 8 seconds. After 15, no process of their groups is left.
-- `a_child_that_exits_leaves_nothing_behind_test_` covers the child that exits.
+- `a_request_of_any_size_does_not_keep_the_child_test_` closes clients whose child
+  has read nothing of a request of 10 bytes to 400 kB.
+- `a_vm_ends_after_close_test_` closes such a client and halts the VM at once.
+- `a_child_that_exits_leaves_nothing_behind_test_` covers the child that exits, and
+  `a_child_that_closes_its_input_goes_on_test_` the one that only stops reading.
 - `the_exit_grace_is_a_setting_test_` sees a child finish its work in time.
 - `arguments_are_never_shell_text_test` passes arguments that a shell would
   change.
