@@ -1,11 +1,59 @@
 # Migrating Relay
 
-| From | To  | Read                                                              |
-| ---- | --- | ----------------------------------------------------------------- |
-| 0.5  | 0.6 | [Migrating from Relay 0.5 to 0.6](#migrating-from-relay-05-to-06) |
-| 0.2  | 0.3 | [Migrating from Relay 0.2 to 0.3](#migrating-from-relay-02-to-03) |
+| From | To         | Read                                                              |
+| ---- | ---------- | ----------------------------------------------------------------- |
+| 0.6  | unreleased | [Changes after 0.6.0](#changes-after-060)                         |
+| 0.5  | 0.6        | [Migrating from Relay 0.5 to 0.6](#migrating-from-relay-05-to-06) |
+| 0.2  | 0.3        | [Migrating from Relay 0.2 to 0.3](#migrating-from-relay-02-to-03) |
 
 The [changelog](https://github.com/gleam-dream/relay/blob/main/CHANGELOG.md) lists the changes of every other version.
+
+# Changes after 0.6.0
+
+## A stdio child is described by a command
+
+**What changed.** `client.stdio` takes one `client.Command` instead of an executable and its arguments. Build the command with `client.command(executable, arguments)`. `client.with_environment` and `client.with_max_pending_calls` now take and return a `Command`, not a `Config`. So does the new `client.with_exit_grace`.
+
+**Why.** Only a stdio child has these settings, but every `Config` took them. `with_max_pending_calls` did nothing on an HTTP or in-process client, and `connect` refused an environment there. Both mistakes no longer compile. Every caller of `stdio` gets a compile error on purpose, because [the life of the child changed too](#a-stdio-child-ends-with-its-client).
+
+**What to do.** Replace `client.stdio(executable, arguments)` with `client.command(executable, arguments) |> client.stdio`. Move `with_environment` and `with_max_pending_calls` before `client.stdio`. All other setters stay after it:
+
+```gleam
+// Before
+client.stdio("my-server", ["--flag"])
+|> client.with_timeout(duration.seconds(5))
+|> client.with_environment([#("TOKEN", token)])
+|> client.with_max_pending_calls(16)
+|> client.connect
+
+// After
+client.command("my-server", ["--flag"])
+|> client.with_environment([#("TOKEN", token)])
+|> client.with_max_pending_calls(16)
+|> client.stdio
+|> client.with_timeout(duration.seconds(5))
+|> client.connect
+```
+
+Remove these two setters from an HTTP or in-process client.
+
+An exhaustive `case` over `client.ConfigField` needs a branch for the new `ExitGrace`. `connect` returns `InvalidConfig(ExitGrace)` for a negative exit grace.
+
+## A stdio child ends with its client
+
+**What changed.** On Linux and macOS, the stdio child and everything it started now end after `client.close`, and also when the application ends or is killed. After its input has ended, the child has 10 seconds to finish. Then it gets `TERM`, and 2 seconds later `KILL`.
+
+**Why.** A program that ignored the end of its input kept running after its client was gone.
+
+**What to do.** Give a server that needs longer to finish more time:
+
+```gleam
+client.command("my-server", [])
+|> client.with_exit_grace(duration.seconds(60))
+|> client.stdio
+```
+
+A program that must live on after the child has to leave the process group of the child, as a daemon does. An executable text file without a `#!` line now runs as a shell script. Before, it could not be started.
 
 # Migrating from Relay 0.5 to 0.6
 
@@ -200,7 +248,7 @@ client.stdio("my-server", [])
 |> client.with_environment([#("API_KEY", key)])
 ```
 
-A name must be non-empty and contain no `=`, and no name or value may contain a NUL byte; `connect` refuses the configuration otherwise with `InvalidConfig(Environment)`. Setting an environment on an HTTP or in-process target is refused the same way.
+A name must be non-empty and contain no `=`, and no name or value may contain a NUL byte; `connect` refuses the configuration otherwise with `InvalidConfig(Environment)`. Setting an environment on an HTTP or in-process target is refused the same way. After 0.6.0 that does not compile, and the example above starts with `client.command("my-server", [])` and ends with `client.stdio`: see [A stdio child is described by a command](#a-stdio-child-is-described-by-a-command).
 
 The allow-list holds against the environment as it is when the child launches. It does not hold against another process in the same VM that calls `os:putenv` while the child launches: a variable set in that moment can reach the child. Set the environment of the VM before you connect, and pass secrets with `with_environment`.
 

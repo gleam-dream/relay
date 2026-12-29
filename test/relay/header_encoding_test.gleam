@@ -873,7 +873,8 @@ for line in sys.stdin:
 
 pub fn stdio_client_ignores_annotations_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["-c", stdio_peer])
+    client.command("python3", ["-c", stdio_peer])
+    |> client.stdio
     |> client.with_label("foreign-stdio")
     |> client.connect
   let assert Ok([found]) = client.list_tools(peer)

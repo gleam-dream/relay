@@ -46,7 +46,8 @@ fn scripted(name: String) -> tool.Definition(Int, List(content.ContentBlock)) {
 
 fn connect() -> client.Client {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.stdio
     |> client.with_timeout(duration.seconds(5))
     |> client.connect
   peer
@@ -75,7 +76,8 @@ fn hold_the_child(peer: client.Client) -> process.Subject(Bool) {
 
 pub fn requests_after_close_fail_at_once_as_not_sent_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    |> client.stdio
     |> client.with_timeout(duration.seconds(4))
     |> client.connect
   client.close(peer)
@@ -255,7 +257,8 @@ pub fn listen_ends_at_its_view_deadline_test() {
 
 pub fn listen_cancelled_before_its_acknowledgement_ends_test() {
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "while IFS= read -r line; do :; done"])
+    client.command("/bin/sh", ["-c", "while IFS= read -r line; do :; done"])
+    |> client.stdio
     |> client.with_timeout(duration.seconds(3))
     |> client.connect
   use token <- cancellation.with_token
@@ -275,7 +278,8 @@ pub fn listen_cancelled_before_its_acknowledgement_ends_test() {
 
 pub fn late_notifications_for_a_closed_subscription_are_dropped_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/late-notifications-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/late-notifications-peer.py"])
+    |> client.stdio
     |> client.with_timeout(duration.seconds(5))
     |> client.connect
   let assert Ok(subscription) =
@@ -373,7 +377,8 @@ pub fn stream_whose_caller_exits_is_cancelled_test() {
 
 pub fn listen_whose_caller_exits_before_its_acknowledgement_is_cancelled_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py", "silent"])
+    |> client.stdio
     |> client.connect
   let listener =
     process.spawn_unlinked(fn() {
@@ -412,7 +417,8 @@ fn cancel_a_call(peer: client.Client, name: String, after: Int) -> Nil {
 
 pub fn closed_streams_do_not_displace_a_cancelled_call_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    |> client.stdio
     |> client.connect
   cancel_a_call(peer, "keep", 200)
   list.repeat(Nil, 257)
@@ -460,7 +466,8 @@ pub fn listen_cancelled_while_waiting_is_never_written_test() {
 
 pub fn closing_a_subscription_does_not_wait_for_a_call_in_flight_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/late-notifications-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/late-notifications-peer.py"])
+    |> client.stdio
     |> client.with_timeout(duration.seconds(2))
     |> client.connect
   let assert Ok(subscription) =
@@ -481,9 +488,10 @@ pub fn closing_a_subscription_does_not_wait_for_a_call_in_flight_test() {
 
 pub fn cancelled_queued_requests_are_never_written_however_many_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
-    |> client.with_timeout(duration.seconds(5))
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py"])
     |> client.with_max_pending_calls(400)
+    |> client.stdio
+    |> client.with_timeout(duration.seconds(5))
     |> client.connect
   let held = hold_the_child(peer)
   // More queued requests are cancelled than the 256 given-up ids the child
@@ -519,7 +527,8 @@ pub fn cancelled_queued_requests_are_never_written_however_many_test() {
 
 fn connect_with(argument: String) -> client.Client {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", argument])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py", argument])
+    |> client.stdio
     |> client.connect
   peer
 }
@@ -586,10 +595,11 @@ pub fn unread_notifications_survive_the_child_test() {
 
 pub fn frames_that_name_no_exchange_are_dropped_test() {
   let assert Ok(peer) =
-    client.stdio("python3", [
+    client.command("python3", [
       "-c",
       "import json, sys\nfor line in sys.stdin:\n    r = json.loads(line)\n    for _ in range(300):\n        print(json.dumps({'jsonrpc': '2.0', 'method': 'notifications/tools/list_changed'}), flush=True)\n    for i in ['stray', r['id']]:\n        print(json.dumps({'jsonrpc': '2.0', 'id': i, 'result': {'resultType': 'complete', 'content': [{'type': 'text', 'text': i}]}}), flush=True)\n",
     ])
+    |> client.stdio
     |> client.connect
   assert answer(peer, "first") != "stray"
   assert answer(peer, "second") != "stray"
@@ -654,7 +664,11 @@ pub fn invalid_output_before_the_first_call_sends_nothing_test() {
       }
     })
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "printf 'starting\\nnow\\n'; cat >/dev/null"])
+    client.command("/bin/sh", [
+      "-c",
+      "printf 'starting\\nnow\\n'; cat >/dev/null",
+    ])
+    |> client.stdio
     |> client.with_label("idle-output")
     |> client.connect
   let assert Ok(detail) = process.receive(rejected, 2000)
@@ -672,7 +686,8 @@ pub fn invalid_output_before_the_first_call_sends_nothing_test() {
 // Only the call that was sent may have had an effect.
 pub fn invalid_output_ends_a_waiting_call_as_not_sent_test() {
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "read line; sleep 1; echo oops; cat"])
+    client.command("/bin/sh", ["-c", "read line; sleep 1; echo oops; cat"])
+    |> client.stdio
     |> client.connect
   let reasons = process.new_subject()
   let ask = fn() {
@@ -713,7 +728,8 @@ pub fn slow_observer_of_rejected_output_holds_nobody_test() {
       }
     })
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
+    client.command("/bin/sh", ["-c", "echo starting; cat >/dev/null"])
+    |> client.stdio
     |> client.with_label("slow-observer")
     |> client.connect
   let assert Ok(Nil) = process.receive(entered, 2000)
@@ -755,7 +771,8 @@ pub fn client_closed_during_a_read_reports_the_end_of_the_stream_test() {
 // cancelled and not answered: its late answer would then close the child.
 pub fn streams_closed_again_do_not_displace_a_cancelled_call_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py", "quiet"])
+    |> client.stdio
     |> client.connect
   let streams =
     list.repeat(Nil, 512)
@@ -822,7 +839,9 @@ pub fn connection_lost_with_a_full_pipe_fails_later_calls_at_once_test() {
     ["sleep 1", "sleep 1; echo garbage; exec cat >/dev/null"],
     fn(script) {
       let assert Ok(peer) =
-        client.stdio("/bin/sh", ["-c", script]) |> client.connect
+        client.command("/bin/sh", ["-c", script])
+        |> client.stdio
+        |> client.connect
       let call = fn(size) {
         client.with_deadline(peer, deadline.after(duration.seconds(3)))
         |> client.call(large(), string.repeat("x", size))
@@ -866,8 +885,9 @@ pub fn unread_stream_ends_at_its_deadline_test() {
 
 pub fn waiting_listens_are_bounded_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py"])
     |> client.with_max_pending_calls(1)
+    |> client.stdio
     |> client.connect
   let held = hold_the_child(peer)
   let results = process.new_subject()
@@ -918,8 +938,9 @@ pub fn connecting_ends_at_its_timeout_test() {
 // arrive at once.
 pub fn pending_limit_counts_calls_test() {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/scripted-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/scripted-peer.py"])
     |> client.with_max_pending_calls(1)
+    |> client.stdio
     |> client.connect
   let results = process.new_subject()
   list.repeat(Nil, 6)

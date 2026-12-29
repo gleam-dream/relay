@@ -7,10 +7,36 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Added
 
-- `client.with_exit_grace(duration)` sets how long a stdio child may take to
-  finish once its input has ended. The default is 10 seconds.
+- `client.with_exit_grace(command, duration)` sets how long a stdio child may take
+  to finish once its input has ended. The default is 10 seconds. `connect` refuses
+  a negative time with `InvalidConfig(ExitGrace)`, a new `client.ConfigField`. An
+  exhaustive `case` over that type needs a branch for it.
 
 ### Changed
+
+- **`client.stdio` takes a `client.Command`, so every call of it must change.**
+  `client.command(executable, arguments)` builds one. `with_environment`,
+  `with_max_pending_calls` and `with_exit_grace` are settings of the command and
+  come before `stdio`. All other setters stay after it:
+
+  ```gleam
+  // Before
+  client.stdio("my-server", ["--flag"])
+  |> client.with_environment([#("TOKEN", token)])
+  |> client.with_timeout(duration.seconds(5))
+
+  // After
+  client.command("my-server", ["--flag"])
+  |> client.with_environment([#("TOKEN", token)])
+  |> client.stdio
+  |> client.with_timeout(duration.seconds(5))
+  ```
+
+  Before, an HTTP or in-process client took these settings too. It ignored the
+  limit of pending calls, and `connect` refused the environment. Now neither
+  compiles. The
+  [migration guide](docs/MIGRATION.md#a-stdio-child-is-described-by-a-command)
+  shows what to change.
 
 - **On Linux and macOS a stdio child now ends with its client, and so does
   everything it started.** Before, a program that ignored the end of its input
@@ -18,15 +44,15 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   - After `client.close` the child has 10 seconds to finish. Then it gets `TERM`,
     and 2 seconds later `KILL`. `close` does not wait for this, so a new client
     can overlap with the old child for about 13 seconds.
+  - `close` returns when Relay has told the launcher of the child. That takes a
+    few milliseconds, or up to about five seconds when the system can start no
+    program.
   - **If your server needs longer to finish, raise the time:**
 
     ```gleam
-    // Before
-    client.stdio("my-server", [])
-
-    // After
-    client.stdio("my-server", [])
+    client.command("my-server", [])
     |> client.with_exit_grace(duration.seconds(60))
+    |> client.stdio
     ```
 
   - When a child exits by itself, what it left running is ended too. A program
@@ -35,7 +61,10 @@ This file starts after Relay 0.5.1. For earlier versions, see the
     the command as shell text. Each child has four small helper
     processes and sees the extra variables `PWD`, `SHLVL` and, on some systems,
     `_`.
-  - On Windows, and without `/bin/sh` or `sleep`, nothing changes.
+  - An executable text file without a `#!` line now runs as a shell script.
+    Before, it could not be started.
+  - On Windows, and without `/bin/sh` or `sleep`, none of this applies: the
+    program is started by itself, as before.
 
 ## 0.6.0
 

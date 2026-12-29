@@ -244,22 +244,23 @@ fn connect_url(url: String) -> client.Client {
 @external(erlang, "relay_ffi", "mailbox_size")
 fn mailbox_size(pid: process.Pid) -> Int
 
-fn runner_config() -> client.Config {
-  client.stdio("./test/fixtures/stdio/relay-stdio", [])
+fn runner() -> client.Command {
+  client.command("./test/fixtures/stdio/relay-stdio", [])
 }
 
 fn connect_runner() -> client.Client {
-  let assert Ok(peer) = client.connect(runner_config())
+  let assert Ok(peer) = client.connect(client.stdio(runner()))
   peer
 }
 
 // A stdio peer that answers every request with this result object.
 fn answering_peer(result: String) -> client.Config {
-  client.stdio("python3", [
+  client.command("python3", [
     "-c",
     "import json, sys\nfor line in sys.stdin:\n    request = json.loads(line)\n    if 'id' in request:\n        print(json.dumps({'jsonrpc': '2.0', 'id': request['id'], 'result': json.loads(sys.argv[1])}), flush=True)\n",
     result,
   ])
+  |> client.stdio
 }
 
 fn runner_property_definition(
@@ -1332,7 +1333,8 @@ pub fn invalid_configuration_fails_before_transport_start_test() {
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.ListingLimits)) =
-    client.stdio("/bin/echo", [])
+    client.command("/bin/echo", [])
+    |> client.stdio
     |> client.with_listing_limits(1, 0)
     |> client.connect
     |> reason_support.of
@@ -1352,8 +1354,9 @@ pub fn invalid_configuration_fails_before_transport_start_test() {
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.MaxPendingCalls)) =
-    client.stdio("/bin/echo", [])
+    client.command("/bin/echo", [])
     |> client.with_max_pending_calls(0)
+    |> client.stdio
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.CaCertFile)) =
@@ -1551,7 +1554,8 @@ pub fn discovered_and_typed_tool_continuations_retain_state_test() {
 
 fn input_peer(methods: List(tool.InputMethod)) -> client.Client {
   let assert Ok(peer) =
-    client.stdio("python3", ["test/fixtures/stdio/input-required-peer.py"])
+    client.command("python3", ["test/fixtures/stdio/input-required-peer.py"])
+    |> client.stdio
     |> client.with_input_methods(methods)
     |> client.connect
   peer
@@ -2139,8 +2143,9 @@ pub fn stdio_child_gets_only_allowed_and_explicit_variables_test() {
   // A secret in this VM's environment must not reach the child.
   putenv("RELAY_TEST_SECRET", "s3cret")
   let config =
-    runner_config()
+    runner()
     |> client.with_environment([#("RELAY_TEST_EXTRA", "given")])
+    |> client.stdio
   let assert Ok(peer) = client.connect(config)
   let env = tool.define("env", named_input(), codec.string())
   let assert Ok(client.Succeeded("(unset)", _)) =
@@ -2176,39 +2181,40 @@ pub fn windows_child_keeps_allowed_variables_in_any_case_test() {
   assert unset == ["Secret_Token"]
 }
 
-pub fn environment_is_refused_for_a_non_stdio_target_test() {
-  let assert Ok(config) = client.http("http://127.0.0.1:1/")
+pub fn a_variable_name_with_an_equals_sign_is_refused_test() {
   let assert Error(error) =
-    config
-    |> client.with_environment([#("NAME", "value")])
-    |> client.connect
-  assert client.reason(error) == client.InvalidConfig(client.Environment)
-
-  // A name with `=` cannot be set in a child environment.
-  let assert Error(error) =
-    runner_config()
+    runner()
     |> client.with_environment([#("A=B", "value")])
+    |> client.stdio
     |> client.connect
   assert client.reason(error) == client.InvalidConfig(client.Environment)
 }
 
 pub fn stdio_client_redacts_its_command_test() {
-  let config = client.stdio("/usr/local/bin/secret-server", ["secret-token"])
-  let printed = string.inspect(config)
-  let assert False = string.contains(printed, "secret-server")
-  let assert False = string.contains(printed, "secret-token")
-  let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/relay-stdio", ["secret-token"])
-    |> client.connect
-  let printed = string.inspect(peer)
-  let assert False = string.contains(printed, "relay-stdio")
-  let assert False = string.contains(printed, "secret-token")
+  let command =
+    client.command("./test/fixtures/stdio/relay-stdio", ["secret-token"])
+    |> client.with_environment([#("SECRET_NAME", "secret-value")])
+  let config = client.stdio(command)
+  let assert Ok(peer) = client.connect(config)
+  let printed = [
+    string.inspect(command),
+    string.inspect(config),
+    string.inspect(peer),
+  ]
+  assert list.filter(printed, fn(text) {
+      string.contains(text, "relay-stdio")
+      || string.contains(text, "secret-token")
+      || string.contains(text, "SECRET_NAME")
+      || string.contains(text, "secret-value")
+    })
+    == []
   client.close(peer)
 }
 
 pub fn stdio_client_subscriptions_retain_ack_and_notifications_test() {
   let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/subscription-peer", [])
+    client.command("./test/fixtures/stdio/subscription-peer", [])
+    |> client.stdio
     |> client.connect
   let assert Ok(subscription) =
     client.listen(peer, [subscriptions.ToolsListChanged])
@@ -2234,7 +2240,8 @@ pub fn stdio_listen_on_a_relay_server_test() {
 
 pub fn stdio_client_preserves_frozen_declaration_fields_test() {
   let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/declaration-peer", [])
+    client.command("./test/fixtures/stdio/declaration-peer", [])
+    |> client.stdio
     |> client.connect
   let assert Ok([declared]) = client.list_tools(peer)
   let assert Ok([resource]) = client.list_resources(peer)
@@ -2280,7 +2287,8 @@ pub fn stdio_client_preserves_frozen_declaration_fields_test() {
 
 pub fn stdio_subscription_is_ordered_cancellable_and_timeout_safe_test() {
   let assert Ok(peer) =
-    client.stdio("./test/fixtures/stdio/subscription-lifecycle-peer", [])
+    client.command("./test/fixtures/stdio/subscription-lifecycle-peer", [])
+    |> client.stdio
     |> client.connect
   let requested = [
     subscriptions.ToolsListChanged,
@@ -2309,7 +2317,9 @@ pub fn stdio_subscription_is_ordered_cancellable_and_timeout_safe_test() {
 
 pub fn stdio_client_handles_child_exit_and_repeated_close_test() {
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "exit 3"]) |> client.connect
+    client.command("/bin/sh", ["-c", "exit 3"])
+    |> client.stdio
+    |> client.connect
   let assert Error(_) = client.discover(peer)
   client.close(peer)
   client.close(peer)
@@ -2317,7 +2327,8 @@ pub fn stdio_client_handles_child_exit_and_repeated_close_test() {
 
 pub fn stdio_child_exit_mid_call_ends_the_client_test() {
   let assert Ok(peer) =
-    client.stdio("/bin/sh", ["-c", "IFS= read -r request; exit 0"])
+    client.command("/bin/sh", ["-c", "IFS= read -r request; exit 0"])
+    |> client.stdio
     |> client.connect
   let assert Error(client.ClientClosed(client.MaybeSent)) =
     client.discover(peer) |> reason_support.of
@@ -2326,7 +2337,7 @@ pub fn stdio_child_exit_mid_call_ends_the_client_test() {
 
 pub fn stdio_timeout_is_timed_out_test() {
   let assert Ok(peer) =
-    runner_config()
+    client.stdio(runner())
     |> client.with_timeout(duration.milliseconds(300))
     |> client.connect
   let started = monotonic_ms()
@@ -2339,8 +2350,9 @@ pub fn stdio_timeout_is_timed_out_test() {
 
 pub fn stdio_pending_call_limit_test() {
   let assert Ok(peer) =
-    runner_config()
+    runner()
     |> client.with_max_pending_calls(1)
+    |> client.stdio
     |> client.connect
   // Wait until the child answers before loading it.
   let assert Ok(_) = client.discover(peer)
@@ -2594,7 +2606,8 @@ pub fn transport_failures_expose_the_call_correlation_test() {
   // A stdio child that exits mid-call closes the connection.
   let exiting =
     labelled(
-      client.stdio("/bin/sh", ["-c", "IFS= read -r request; exit 0"]),
+      client.command("/bin/sh", ["-c", "IFS= read -r request; exit 0"])
+        |> client.stdio,
       "stdio-exit",
     )
   let #(outcome, sent) =
@@ -2710,7 +2723,7 @@ pub fn timeout_and_cancellation_expose_the_call_correlation_test() {
 
   // And over stdio: a timeout and a cancellation.
   let assert Ok(stdio) =
-    runner_config()
+    client.stdio(runner())
     |> client.with_timeout(duration.milliseconds(300))
     |> client.connect
   let assert Error(stdio_late) =
@@ -2741,8 +2754,9 @@ pub fn timeout_and_cancellation_expose_the_call_correlation_test() {
 
 pub fn pending_call_overflow_exposes_the_call_correlation_test() {
   let assert Ok(peer) =
-    runner_config()
+    runner()
     |> client.with_max_pending_calls(1)
+    |> client.stdio
     |> client.connect
   let slow = runner_property_definition("slow", "ms")
   // `connect` does not wait for the runner to start; its first answer does.
@@ -2825,8 +2839,8 @@ pub fn errors_before_a_request_carry_a_correlation_test() {
   let assert client.InvalidConfig(client.Url) = client.reason(bad_url)
   let assert Ok(config) = client.http("http://127.0.0.1:1/")
   let assert Error(bad_setting) =
-    client.connect(client.with_max_pending_calls(config, 0))
-  let assert client.InvalidConfig(client.MaxPendingCalls) =
+    client.connect(client.with_listing_limits(config, 0, 1))
+  let assert client.InvalidConfig(client.ListingLimits) =
     client.reason(bad_setting)
   let assert False = text_of(bad_url) == text_of(bad_setting)
   client.close(peer)
