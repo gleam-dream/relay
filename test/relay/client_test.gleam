@@ -1489,26 +1489,43 @@ pub fn a_body_limit_of_the_callers_client_ends_a_listen_stream_test() {
     )
     |> http_gun.start
   let assert Ok(config) = client.http(url)
-  let listen = fn(gun, config) {
-    let assert Ok(peer) =
-      config |> client.with_http_client(gun) |> client.connect
+  let listen = fn(config) {
+    let assert Ok(peer) = client.connect(config)
     let assert Ok(subscription) =
       client.listen(peer, [subscriptions.ToolsListChanged])
     #(peer, subscription)
   }
-  let #(limited, ending) = listen(http_gun.with_body_limit(gun, 600), config)
-  // Relay's own limit is for each event, so this stream passes 600 bytes.
-  let #(open, lasting) =
-    listen(gun, client.with_max_response_bytes(config, 600))
+  let #(limited, ending) =
+    config
+    |> client.with_http_client(http_gun.with_body_limit(gun, 600))
+    |> listen
+  // Relay's own limit is for each event, so these streams pass 600 bytes.
+  let config = client.with_max_response_bytes(config, 600)
+  let #(open, lasting) = config |> client.with_http_client(gun) |> listen
+  let #(owned, also_lasting) = listen(config)
 
   churn(handler, 10)
 
   let assert Error(ended) = await_end(ending, 3)
   assert client.reason(ended) == client.ResponseTooLarge(600)
   let assert Ok(Nil) = await_end(lasting, 1)
+  let assert Ok(Nil) = await_end(also_lasting, 1)
   client.close(limited)
   client.close(open)
+  client.close(owned)
   http_gun.stop(gun)
+  http.stop(handler)
+}
+
+// The first event acknowledges the subscription. It arrives in one piece.
+pub fn a_listen_event_over_the_limit_ends_the_stream_test() {
+  let #(handler, url) = start_http(server.new([]))
+  let assert Ok(config) = client.http(url)
+  let assert Ok(peer) =
+    config |> client.with_max_response_bytes(50) |> client.connect
+  let assert Error(client.ResponseTooLarge(50)) =
+    client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
+  client.close(peer)
   http.stop(handler)
 }
 

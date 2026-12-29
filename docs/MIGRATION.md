@@ -26,7 +26,7 @@ config |> client.with_http_client(http_gun.with_body_limit(gun, 100_000, http_gu
 config |> client.with_http_client(gun) |> client.with_max_response_bytes(100_000)
 ```
 
-A body limit that stays on the HTTP Gun client ends a `listen` stream with `ResponseTooLarge` once all its events together pass the limit.
+A body limit that stays on the HTTP Gun client ends a `listen` stream with `ResponseTooLarge` once the whole stream passes the limit. The keepalive comments that a server sends on a quiet stream count too.
 
 ## A stdio child is described by a command
 

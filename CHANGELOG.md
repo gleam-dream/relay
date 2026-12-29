@@ -28,6 +28,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 - `ResponseTooLarge` names the limit that ended the response. With a smaller
   limit on your own HTTP Gun client it named Relay's.
+- A `listen` event over `client.with_max_response_bytes` always ends the stream
+  with `ResponseTooLarge`. It was accepted when it arrived in one piece.
 - A streamed answer fails with `ResponseTooLarge` as soon as the bytes received
   pass the limit. An answer used to be accepted when the same piece of the stream
   that passed the limit also completed it.

@@ -1153,7 +1153,6 @@ fn http_peer(
         gun_config.default()
         |> gun_config.with_destination(policy)
         |> gun_config.with_connect_timeout(config.connect_timeout)
-        |> gun_config.with_max_response_body_bytes(config.max_response_bytes)
         // `close` cancels in-flight calls instead of draining them: stopping
         // closes each open response's connection at once, which is how MCP
         // cancels a request over Streamable HTTP.
@@ -1604,19 +1603,21 @@ fn next_event(
   deadline: Int,
   budget: Budget,
 ) -> #(Option(BitArray), BitArray, Result(Nil, Error)) {
+  let too_large = #(
+    None,
+    <<>>,
+    Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation)),
+  )
   case split_event(pending) {
     Some(#(event, rest)) ->
-      case event_data(event) {
-        Some(data) -> #(Some(data), rest, Ok(Nil))
-        None -> next_event(stream, rest, at_end, deadline, budget)
+      case string.byte_size(event) > budget.max_bytes, event_data(event) {
+        True, _ -> too_large
+        False, Some(data) -> #(Some(data), rest, Ok(Nil))
+        False, None -> next_event(stream, rest, at_end, deadline, budget)
       }
     None ->
       case bit_array.byte_size(pending) > budget.max_bytes {
-        True -> #(
-          None,
-          <<>>,
-          Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation)),
-        )
+        True -> too_large
         False ->
           case
             body.next_within(
