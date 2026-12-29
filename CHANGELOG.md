@@ -5,6 +5,18 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ## Unreleased
 
+### Breaking
+
+- **Relay needs HTTP Gun 0.6, and a body limit on your own HTTP Gun client now
+  applies to every response.** Relay used to replace it for a call, and HTTP Gun
+  ignored it for a `listen` stream. Now the smaller of your limit and
+  `client.with_max_response_bytes` ends a call. Your limit also ends a `listen`
+  stream once the stream has carried that many bytes. If you give Relay a client
+  with `http_gun.with_body_limit`, remove that limit and set
+  `client.with_max_response_bytes`: for a `listen` stream it limits each event.
+  The [migration guide](docs/MIGRATION.md#relay-needs-http-gun-06) shows what to
+  change.
+
 ### Added
 
 - `client.with_exit_grace(command, duration)` sets how long a stdio child may take
@@ -14,6 +26,11 @@ This file starts after Relay 0.5.1. For earlier versions, see the
 
 ### Changed
 
+- `ResponseTooLarge` names the limit that ended the response. With a smaller
+  limit on your own HTTP Gun client it named Relay's.
+- A streamed answer fails with `ResponseTooLarge` as soon as the bytes received
+  pass the limit. An answer used to be accepted when the same piece of the stream
+  that passed the limit also completed it.
 - **`client.stdio` takes a `client.Command`, so every call of it must change.**
   `client.command(executable, arguments)` builds one. `with_environment`,
   `with_max_pending_calls` and `with_exit_grace` are settings of the command and

@@ -12,7 +12,7 @@ gleam_erlang = ">= 1.0.0 and < 2.0.0"
 gleam_time = ">= 1.11.0 and < 2.0.0"
 json_blueprint = ">= 5.0.0 and < 6.0.0"
 sinal = ">= 0.2.0 and < 0.4.0"
-http_gun = ">= 0.4.0 and < 0.6.0"
+http_gun = { git = "https://github.com/gleam-dream/http_gun.git", ref = "e521e5edd07ce561714a0cb749a252a17ba931b3" }
 
 [dev-dependencies]
 gleeunit = ">= 1.0.0 and < 2.0.0"
