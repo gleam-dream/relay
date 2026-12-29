@@ -10,6 +10,24 @@ The [changelog](https://github.com/gleam-dream/relay/blob/main/CHANGELOG.md) lis
 
 # Changes after 0.6.0
 
+## Relay needs HTTP Gun 0.6
+
+**What changed.** Relay needs `http_gun >= 0.6.0 and < 0.7.0`. In HTTP Gun 0.6, `http_gun.with_body_limit` takes no overflow argument, bounds every response however it is read, and the smallest of several limits applies.
+
+**Why.** A limit that is set and then ignored gives no sign that it is ignored.
+
+**What to do.** If your application uses HTTP Gun itself, move it to 0.6 and follow the [HTTP Gun changelog](https://github.com/gleam-dream/http_gun/blob/main/CHANGELOG.md). If you give Relay a client with a body limit, set the limit on Relay instead:
+
+```gleam
+// Before
+config |> client.with_http_client(http_gun.with_body_limit(gun, 100_000, http_gun.Fail))
+
+// After
+config |> client.with_http_client(gun) |> client.with_max_response_bytes(100_000)
+```
+
+A body limit that stays on the HTTP Gun client ends a `listen` stream with `ResponseTooLarge` once the whole stream passes the limit. The keepalive comments that a server sends on a quiet stream count too.
+
 ## A stdio child is described by a command
 
 **What changed.** `client.stdio` takes one `client.Command` instead of an executable and its arguments. Build the command with `client.command(executable, arguments)`. `client.with_environment` and `client.with_max_pending_calls` now take and return a `Command`, not a `Config`. So does the new `client.with_exit_grace`.

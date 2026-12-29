@@ -1,6 +1,8 @@
 import gleam/dict
 import gleam/erlang/atom
 import gleam/erlang/process.{type Subject}
+import gleam/http/request
+import gleam/http/response
 import gleam/int
 import gleam/json
 import gleam/list
@@ -13,6 +15,7 @@ import http_gun/cancellation
 import http_gun/config as gun_config
 import http_gun/deadline
 import http_gun/destination
+import http_gun/testing as gun_testing
 import json/blueprint/codec.{type Codec}
 import json/blueprint/number
 import json/blueprint/value
@@ -1429,6 +1432,101 @@ pub fn request_over_the_http_limits_is_not_sent_test() {
   client.close(peer)
   http_gun.stop(gun)
   http.stop(listener)
+}
+
+// Each notification is far below the limit; together they pass it before the
+// answer arrives.
+pub fn the_response_limit_counts_a_whole_streamed_answer_test() {
+  let discover = fn(limit_gun, limit_relay) {
+    let notification = <<
+      "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\n\n",
+    >>
+    let answer =
+      response.new(200)
+      |> response.set_header("content-type", "text/event-stream")
+      |> response.set_body(list.repeat(notification, 5))
+    let assert Ok(gun) =
+      [
+        gun_testing.exchange(
+          request.new() |> request.set_body(<<>>),
+          gun_testing.Respond(answer, gun_testing.Finished([])),
+        ),
+      ]
+      |> gun_testing.script
+      |> gun_testing.matching(fn(_, _) { True })
+      |> gun_testing.playback(gun_config.default())
+    let assert Ok(config) = client.http("http://127.0.0.1/")
+    let assert Ok(peer) =
+      config
+      |> client.with_http_client(limit_gun(gun))
+      |> limit_relay
+      |> client.connect
+    let failure = client.discover(peer) |> reason_support.of
+    client.close(peer)
+    http_gun.stop(gun)
+    failure
+  }
+
+  let assert Error(client.ResponseTooLarge(200)) =
+    discover(fn(gun) { gun }, client.with_max_response_bytes(_, 200))
+  // The smaller limit of the caller's own client applies, and is the one named.
+  let assert Error(client.ResponseTooLarge(150)) =
+    discover(http_gun.with_body_limit(_, 150), client.with_max_response_bytes(
+      _,
+      200,
+    ))
+  // Within the limit, the stream is read to its end, which brings no answer.
+  let assert Error(client.ConnectionClosed(client.MaybeSent)) =
+    discover(fn(gun) { gun }, fn(config) { config })
+}
+
+pub fn a_body_limit_of_the_callers_client_ends_a_listen_stream_test() {
+  let #(handler, url) = start_http(server.new([]))
+  let assert Ok(gun) =
+    gun_config.default()
+    |> gun_config.with_destination(
+      destination.default() |> destination.allow_loopback,
+    )
+    |> http_gun.start
+  let assert Ok(config) = client.http(url)
+  let listen = fn(config) {
+    let assert Ok(peer) = client.connect(config)
+    let assert Ok(subscription) =
+      client.listen(peer, [subscriptions.ToolsListChanged])
+    #(peer, subscription)
+  }
+  let #(limited, ending) =
+    config
+    |> client.with_http_client(http_gun.with_body_limit(gun, 600))
+    |> listen
+  // Relay's own limit is for each event, so these streams pass 600 bytes.
+  let config = client.with_max_response_bytes(config, 600)
+  let #(open, lasting) = config |> client.with_http_client(gun) |> listen
+  let #(owned, also_lasting) = listen(config)
+
+  churn(handler, 10)
+
+  let assert Error(ended) = await_end(ending, 3)
+  assert client.reason(ended) == client.ResponseTooLarge(600)
+  let assert Ok(Nil) = await_end(lasting, 1)
+  let assert Ok(Nil) = await_end(also_lasting, 1)
+  client.close(limited)
+  client.close(open)
+  client.close(owned)
+  http_gun.stop(gun)
+  http.stop(handler)
+}
+
+// The first event acknowledges the subscription. It arrives in one piece.
+pub fn a_listen_event_over_the_limit_ends_the_stream_test() {
+  let #(handler, url) = start_http(server.new([]))
+  let assert Ok(config) = client.http(url)
+  let assert Ok(peer) =
+    config |> client.with_max_response_bytes(50) |> client.connect
+  let assert Error(client.ResponseTooLarge(50)) =
+    client.listen(peer, [subscriptions.ToolsListChanged]) |> reason_support.of
+  client.close(peer)
+  http.stop(handler)
 }
 
 pub fn headers_over_the_http_limits_are_not_sent_test() {

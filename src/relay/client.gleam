@@ -484,6 +484,11 @@ pub fn with_ca_cert_file(config: Config, path: String) -> Config {
 /// Sends through this HTTP Gun client instead of starting one, sharing its
 /// pool, destination policy, cassettes and telemetry. Relay narrows each
 /// request to the URL's host and never stops the client.
+///
+/// A body limit on this client (`http_gun.with_body_limit`) counts every byte
+/// of a response, so it also ends a `listen` stream once the stream has carried
+/// that many bytes, with `ResponseTooLarge`. Set `with_max_response_bytes`
+/// instead: for a `listen` stream it limits each event.
 pub fn with_http_client(config: Config, client: http_gun.Client) -> Config {
   Config(..config, http_client: Some(client))
 }
@@ -1148,7 +1153,6 @@ fn http_peer(
         gun_config.default()
         |> gun_config.with_destination(policy)
         |> gun_config.with_connect_timeout(config.connect_timeout)
-        |> gun_config.with_max_response_body_bytes(config.max_response_bytes)
         // `close` cancels in-flight calls instead of draining them: stopping
         // closes each open response's connection at once, which is how MCP
         // cancels a request over Streamable HTTP.
@@ -1239,7 +1243,7 @@ fn http_peer(
       // listen timeout bounds only an established listen stream.
       let client =
         view(budget, duration.milliseconds(remaining_ms(budget)))
-        |> http_gun.with_body_limit(budget.max_bytes, http_gun.Fail)
+        |> http_gun.with_body_limit(budget.max_bytes)
         |> http_gun.with_additional_cancellation(http_owner.token(owner))
       let outcome =
         http_gun.with_response(
@@ -1251,7 +1255,7 @@ fn http_peer(
               response.status,
               is_event_stream(response.headers)
             {
-              200, True -> stream_response(response.body, <<>>, 0, budget)
+              200, True -> stream_response(response.body, <<>>, budget)
               _, _ ->
                 body.collect(response.body, budget.max_bytes)
                 |> result.map(fn(collected) { collected.bytes })
@@ -1425,6 +1429,9 @@ fn gun_failure(failure: gun_error.Failure, budget: Budget) -> Error {
     gun_error.Refused, _ -> Refused
     // HTTP Gun's own connect or idle timeout.
     gun_error.TimedOut, _ -> TimedOut(evidence)
+    // The caller's own HTTP Gun client can have a smaller limit than Relay's.
+    _, gun_error.LimitExceeded(gun_error.ResponseBodyBytes, limit:, ..) ->
+      ResponseTooLarge(limit)
     gun_error.TooLarge, _ -> ResponseTooLarge(budget.max_bytes)
     gun_error.CancelledLocally, _ -> Cancelled(evidence)
     gun_error.Network, _ if evidence == NotSent -> ConnectFailed
@@ -1467,11 +1474,9 @@ fn is_event_stream(headers: List(#(String, String))) -> Bool {
 // returns that frame. Notifications that precede it, such as
 // `notifications/progress`, are skipped. The caller closes the stream, so a
 // server that keeps it open after the response does not hold the call.
-// `read` counts the bytes taken from the stream against the response limit.
 fn stream_response(
   stream: body.Body,
   pending: BitArray,
-  read: Int,
   budget: Budget,
 ) -> Result(BitArray, Error) {
   case split_event(pending) {
@@ -1479,20 +1484,19 @@ fn stream_response(
       case event_data(event) {
         Some(data) ->
           case is_notification(data) {
-            True -> stream_response(stream, rest, read, budget)
+            True -> stream_response(stream, rest, budget)
             False -> Ok(data)
           }
-        None -> stream_response(stream, rest, read, budget)
+        None -> stream_response(stream, rest, budget)
       }
     None -> {
-      use #(pending, read) <- result.try(read_to_blank_line(
+      use pending <- result.try(read_to_blank_line(
         stream,
         pending,
         line_end(pending),
-        read,
         budget,
       ))
-      stream_response(stream, pending, read, budget)
+      stream_response(stream, pending, budget)
     }
   }
 }
@@ -1511,26 +1515,19 @@ fn read_to_blank_line(
   stream: body.Body,
   pending: BitArray,
   at: LineEnd,
-  read: Int,
   budget: Budget,
-) -> Result(#(BitArray, Int), Error) {
-  case read > budget.max_bytes {
-    True ->
-      Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation))
-    False ->
-      case body.next(stream) {
-        Ok(body.Chunk(chunk)) -> {
-          let pending = <<pending:bits, chunk:bits>>
-          let read = read + bit_array.byte_size(chunk)
-          case blank_line(chunk, at) {
-            Ok(Nil) -> Ok(#(pending, read))
-            Error(at) -> read_to_blank_line(stream, pending, at, read, budget)
-          }
-        }
-        Ok(body.End(_)) ->
-          Error(Failed(ConnectionClosed(MaybeSent), budget.correlation))
-        Error(failure) -> Error(gun_failure(failure, budget))
+) -> Result(BitArray, Error) {
+  case body.next(stream) {
+    Ok(body.Chunk(chunk)) -> {
+      let pending = <<pending:bits, chunk:bits>>
+      case blank_line(chunk, at) {
+        Ok(Nil) -> Ok(pending)
+        Error(at) -> read_to_blank_line(stream, pending, at, budget)
       }
+    }
+    Ok(body.End(_)) ->
+      Error(Failed(ConnectionClosed(MaybeSent), budget.correlation))
+    Error(failure) -> Error(gun_failure(failure, budget))
   }
 }
 
@@ -1606,19 +1603,21 @@ fn next_event(
   deadline: Int,
   budget: Budget,
 ) -> #(Option(BitArray), BitArray, Result(Nil, Error)) {
+  let too_large = #(
+    None,
+    <<>>,
+    Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation)),
+  )
   case split_event(pending) {
     Some(#(event, rest)) ->
-      case event_data(event) {
-        Some(data) -> #(Some(data), rest, Ok(Nil))
-        None -> next_event(stream, rest, at_end, deadline, budget)
+      case string.byte_size(event) > budget.max_bytes, event_data(event) {
+        True, _ -> too_large
+        False, Some(data) -> #(Some(data), rest, Ok(Nil))
+        False, None -> next_event(stream, rest, at_end, deadline, budget)
       }
     None ->
       case bit_array.byte_size(pending) > budget.max_bytes {
-        True -> #(
-          None,
-          <<>>,
-          Error(Failed(ResponseTooLarge(budget.max_bytes), budget.correlation)),
-        )
+        True -> too_large
         False ->
           case
             body.next_within(
