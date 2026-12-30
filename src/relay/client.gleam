@@ -903,7 +903,7 @@ type Budget {
     opening_deadline: Int,
     /// The reason when the time is up: it names the limit that comes first.
     expired: fn(Evidence) -> Reason,
-    deadline: Option(Deadline),
+    deadlines: List(Deadline),
     tokens: List(Token),
     correlation: Correlation,
     max_bytes: Int,
@@ -941,7 +941,7 @@ pub opaque type Client {
   Client(
     peer: Peer,
     config: Config,
-    deadline: Option(Deadline),
+    deadlines: List(Deadline),
     tokens: List(Token),
     correlation: Option(Correlation),
     idempotency_key: Option(String),
@@ -1056,7 +1056,7 @@ pub fn connect(config: Config) -> Result(Client, Error) {
       http_gun.correlation(gun)
     _ -> None
   }
-  Ok(Client(peer, config, None, [], correlation, None))
+  Ok(Client(peer, config, [], [], correlation, None))
 }
 
 /// Closes the connection and every request and stream on it, without
@@ -1087,15 +1087,7 @@ pub fn close(client: Client) -> Nil {
 /// `DeadlinePassed`. Of several deadlines on one view the earliest applies, so
 /// a library that adds its own never extends the application's.
 pub fn with_deadline(client: Client, deadline: Deadline) -> Client {
-  let earliest = case client.deadline {
-    Some(current) ->
-      case ms(deadline.remaining(current)) <= ms(deadline.remaining(deadline)) {
-        True -> current
-        False -> deadline
-      }
-    None -> deadline
-  }
-  Client(..client, deadline: Some(earliest))
+  Client(..client, deadlines: [deadline, ..client.deadlines])
 }
 
 /// A view whose operations end when `token` is cancelled. A cancelled HTTP
@@ -1166,11 +1158,11 @@ fn check_idempotency_key(
 
 fn budget(client: Client, call: Correlation) -> Budget {
   let #(remaining, expired) =
-    first_limit(client.config.timeout, client.deadline)
+    first_limit(client.config.timeout, client.deadlines)
   Budget(
     opening_deadline: monotonic_ms() + remaining,
     expired: expired,
-    deadline: client.deadline,
+    deadlines: client.deadlines,
     tokens: client.tokens,
     correlation: call,
     max_bytes: client.config.max_response_bytes,
@@ -1181,13 +1173,18 @@ fn budget(client: Client, call: Correlation) -> Budget {
 // it is the deadline: no later call through the view can succeed.
 fn first_limit(
   timeout: Duration,
-  deadline: Option(Deadline),
+  deadlines: List(Deadline),
 ) -> #(Int, fn(Evidence) -> Reason) {
   let timeout = ms(timeout)
-  case option.map(deadline, fn(at) { ms(deadline.remaining(at)) }) {
-    Some(left) if left <= timeout -> #(left, DeadlinePassed)
+  case ms_until_first(deadlines) {
+    Ok(left) if left <= timeout -> #(left, DeadlinePassed)
     _ -> #(timeout, TimedOut)
   }
+}
+
+fn ms_until_first(deadlines: List(Deadline)) -> Result(Int, Nil) {
+  list.map(deadlines, fn(at) { ms(deadline.remaining(at)) })
+  |> list.reduce(int.min)
 }
 
 fn remaining_ms(budget: Budget) -> Int {
@@ -1292,10 +1289,7 @@ fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
   }
   let view = fn(budget: Budget, timeout: Duration) {
     let view = http_gun.with_timeout(gun, timeout)
-    let view = case budget.deadline {
-      Some(deadline) -> http_gun.with_deadline(view, deadline)
-      None -> view
-    }
+    let view = list.fold(budget.deadlines, view, http_gun.with_deadline)
     list.fold(budget.tokens, view, http_gun.with_cancellation)
     |> http_gun.with_correlation(budget.correlation)
   }
@@ -1337,7 +1331,7 @@ fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
         view(budget, listen_timeout)
         |> http_gun.with_cancellation(http_owner.token(owner))
       // HTTP Gun knows only the limits of the whole stream.
-      let #(_, expired) = first_limit(listen_timeout, budget.deadline)
+      let #(_, expired) = first_limit(listen_timeout, budget.deadlines)
       let whole = Budget(..budget, expired: expired)
       case
         http_gun.open(client, build(out, "text/event-stream", budget, headers))
@@ -1797,9 +1791,9 @@ fn owned_peer(
         key,
         out.body,
         until: budget.opening_deadline,
-        lifetime: option.map(budget.deadline, fn(at) {
-          monotonic_ms() + ms(deadline.remaining(at))
-        }),
+        lifetime: ms_until_first(budget.deadlines)
+          |> result.map(fn(left) { monotonic_ms() + left })
+          |> option.from_result,
         tokens: budget.tokens,
       )
       |> result.map(fn(first) {
