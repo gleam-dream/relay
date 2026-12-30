@@ -81,10 +81,11 @@ fn trigger(peer: client.Client, name: String) -> Nil {
 
 pub fn fixture_diagnostics_mutate_tool_catalog_and_notify_prompt_stream_test() {
   let handler = fixture.start()
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(handler)) <> "/mcp",
     )
+  let config = client.http(endpoint)
   let assert Ok(peer) = client.connect(config)
   let assert Ok(stream) =
     client.listen(peer, [

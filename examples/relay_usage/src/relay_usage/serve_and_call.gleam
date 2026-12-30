@@ -34,8 +34,8 @@ pub fn serve_and_call() -> Nil {
   let assert Ok(mcp) = http.start(http.new(service))
   let url = "http://127.0.0.1:" <> int.to_string(http.port(mcp)) <> "/"
 
-  let assert Ok(config) = client.http(url)
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   let assert Ok(client.Succeeded("Hello, Ada!", _)) =
     client.call(peer, greet(), "Ada")
   client.close(peer)
@@ -57,8 +57,8 @@ pub fn handle_failed_calls() -> Nil {
   let service = server.new([tool.handle(greet(), fn(name) { Ok(name) })])
   let assert Ok(mcp) = http.start(http.new(service))
   let url = "http://127.0.0.1:" <> int.to_string(http.port(mcp)) <> "/"
-  let assert Ok(config) = client.http(url)
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   http.stop(mcp)
   let assert Error(error) = client.call(peer, greet(), "Ada")
   // Ask `is_retryable` whether to call again. The kind and the evidence classify
@@ -76,8 +76,8 @@ pub fn handle_failed_calls() -> Nil {
 fn connect_in_process(service: server.Server(Nil)) -> client.Client {
   let assert Ok(mcp) = http.start(http.new(service))
   let url = "http://127.0.0.1:" <> int.to_string(http.port(mcp)) <> "/"
-  let assert Ok(config) = client.http(url)
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   peer
 }
 

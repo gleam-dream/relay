@@ -6,6 +6,7 @@ import gleam/bool
 import gleam/erlang/process
 import gleam/int
 import gleam/list
+import gleam/option.{None}
 import gleam/otp/static_supervisor
 import gleam/time/duration
 import http_gun
@@ -70,17 +71,26 @@ fn on_each_transport(test_with: fn(Transport) -> Nil) -> Nil {
 }
 
 fn with_http(run: fn(client.Config) -> Nil) -> Nil {
+  use endpoint <- with_endpoint
+  run(client.http(endpoint))
+}
+
+fn with_endpoint(run: fn(client.Endpoint) -> Nil) -> Nil {
   let assert Ok(listener) = http.start(http.new(slow_server()))
-  run(config_of(listener))
+  run(endpoint_of(listener))
   http.stop(listener)
 }
 
-fn config_of(listener: http.Handler(a)) -> client.Config {
-  let assert Ok(config) =
-    client.http(
+fn endpoint_of(listener: http.Handler(a)) -> client.Endpoint {
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
-  config
+  endpoint
+}
+
+fn lent(endpoint: client.Endpoint, gun: http_gun.Client) -> client.Config {
+  endpoint |> client.with_http_client(client.Lent(gun)) |> client.http
 }
 
 /// The reason of every attempt of a program that tries again for as long as
@@ -194,10 +204,11 @@ pub fn deadline_that_passes_during_a_call_or_a_stream_stops_the_loop_test() {
 }
 
 pub fn listen_timeout_reopens_the_stream_test() {
-  use config <- with_http
+  use endpoint <- with_endpoint
   let assert Ok(peer) =
-    config
+    endpoint
     |> client.with_listen_timeout(duration.milliseconds(200))
+    |> client.http
     |> client.connect
   let assert Ok(_) = client.discover(peer)
   let ended = list.repeat(client.TimedOut(client.MaybeSent), most)
@@ -231,7 +242,7 @@ pub fn reason_names_the_limit_that_ended_the_call_test() {
 /// Why a call ended that was interrupted once its handler had begun. `connect`
 /// also returns the interruption.
 fn interrupted_call(
-  connect: fn(client.Config) -> #(client.Client, fn() -> Nil),
+  connect: fn(client.Endpoint) -> #(client.Client, fn() -> Nil),
 ) -> client.Error {
   let begun = process.new_subject()
   let handler = fn(ms) {
@@ -241,7 +252,7 @@ fn interrupted_call(
   }
   let assert Ok(listener) =
     http.start(http.new(server.new([tool.handle(slow(), handler)])))
-  let #(peer, interrupt) = connect(config_of(listener))
+  let #(peer, interrupt) = connect(endpoint_of(listener))
   let ended = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
@@ -261,8 +272,8 @@ fn connected(config: client.Config) -> client.Client {
 
 pub fn http_request_of_a_closed_client_says_so_test() {
   let error =
-    interrupted_call(fn(config) {
-      let peer = connected(config)
+    interrupted_call(fn(endpoint) {
+      let peer = connected(client.http(endpoint))
       #(peer, fn() { client.close(peer) })
     })
   assert client.reason(error) == client.ClientClosed(client.MaybeSent)
@@ -281,9 +292,9 @@ fn loopback() -> gun_config.Config {
 // The rules of the application's HTTP client refuse loopback, and they do not
 // change by themselves.
 pub fn loop_through_a_client_that_refuses_the_host_stops_test() {
-  use config <- with_http
+  use endpoint <- with_endpoint
   let assert Ok(gun) = http_gun.start(gun_config.default())
-  let peer = connected(client.with_http_client(config, gun))
+  let peer = connected(lent(endpoint, gun))
   stops_at_once(peer, "refused host", client.Refused)
   http_gun.stop(gun)
 }
@@ -295,21 +306,21 @@ pub fn restart_of_the_applications_http_client_ends_only_its_requests_test() {
     static_supervisor.new(static_supervisor.OneForOne)
     |> static_supervisor.add(http_gun.supervised(loopback(), name))
     |> static_supervisor.start
-  let borrowed = fn(config) {
-    connected(client.with_http_client(config, http_gun.named(name)))
+  let borrowed = fn(endpoint) {
+    connected(lent(endpoint, http_gun.named(name)))
   }
   let restart = fn() {
     let assert Ok(pid) = process.named(name)
     process.kill(pid)
   }
   let lost = client.ConnectionClosed(client.MaybeSent)
-  let error = interrupted_call(fn(config) { #(borrowed(config), restart) })
+  let error = interrupted_call(fn(endpoint) { #(borrowed(endpoint), restart) })
   assert client.reason(error) == lost
   assert client.is_retryable(error, idempotent: True)
 
   await_restart(name, 200)
-  use config <- with_http
-  let peer = borrowed(config)
+  use endpoint <- with_endpoint
+  let peer = borrowed(endpoint)
   let assert Ok(stream) = listen(peer)
   restart()
   assert client.reason(end_of(stream)) == lost
@@ -340,8 +351,8 @@ fn links_of(process: process.Pid) -> List(process.Pid)
 pub fn death_of_relays_own_http_client_closes_the_client_test() {
   process.trap_exits(True)
   let error =
-    interrupted_call(fn(config) {
-      let #(peer, pool, _) = with_pool(config)
+    interrupted_call(fn(endpoint) {
+      let #(peer, pool, _) = with_pool(client.http(endpoint))
       #(peer, fn() { process.kill(pool) })
     })
   assert client.reason(error) == client.ClientClosed(client.MaybeSent)
@@ -367,7 +378,7 @@ fn with_pool(
 pub fn death_of_relays_own_http_client_ends_the_wait_for_headers_test() {
   process.trap_exits(True)
   let begun = process.new_subject()
-  let #(peer, pool, _) = with_pool(blocking_headers(begun))
+  let #(peer, pool, _) = with_pool(client.http(blocking_headers(begun)))
   let ended = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() { process.send(ended, client.discover(peer)) })
@@ -387,7 +398,7 @@ pub fn stop_of_the_applications_http_client_leaves_the_wait_for_headers_test() {
   let assert Ok(gun) = http_gun.start(loopback())
   let peer =
     blocking_headers(begun)
-    |> client.with_http_client(gun)
+    |> lent(gun)
     |> client.with_timeout(duration.milliseconds(300))
     |> connected
   http_gun.stop(gun)
@@ -396,9 +407,9 @@ pub fn stop_of_the_applications_http_client_leaves_the_wait_for_headers_test() {
   assert process.receive(begun, 0) == Ok(Nil)
 }
 
-fn blocking_headers(begun: process.Subject(Nil)) -> client.Config {
-  let assert Ok(config) = client.http("http://127.0.0.1:9/")
-  client.with_headers(config, fn() {
+fn blocking_headers(begun: process.Subject(Nil)) -> client.Endpoint {
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:9/")
+  client.with_headers(endpoint, fn() {
     process.send(begun, Nil)
     process.sleep_forever()
     []
@@ -406,7 +417,8 @@ fn blocking_headers(begun: process.Subject(Nil)) -> client.Config {
 }
 
 pub fn crash_of_relays_own_http_client_reaches_the_connecting_process_test() {
-  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:9/")
+  let config = client.http(endpoint)
   let #(#(_, pool, _), connector, _) = connector(fn() { with_pool(config) })
   let monitor = process.monitor(connector)
   process.kill(pool)
@@ -422,9 +434,9 @@ fn ended_by(monitor: process.Monitor) -> process.ExitReason {
 }
 
 pub fn read_of_a_closed_subscription_says_cancelled_test() {
-  use config <- with_http
+  use endpoint <- with_endpoint
   let assert Ok(gun) = http_gun.start(loopback())
-  list.each([config, client.with_http_client(config, gun)], fn(config) {
+  list.each([client.http(endpoint), lent(endpoint, gun)], fn(config) {
     let peer = connected(config)
     let assert Ok(stream) = listen(peer)
     client.close_subscription(stream)
@@ -503,8 +515,9 @@ pub fn client_whose_connecting_process_returned_is_closed_only_over_http_test() 
 pub fn return_of_the_connecting_process_ends_the_pool_and_its_requests_test() {
   let monitors = process.new_subject()
   let error =
-    interrupted_call(fn(config) {
-      let #(#(peer, pool, _), _, leave) = connector(fn() { with_pool(config) })
+    interrupted_call(fn(endpoint) {
+      let #(#(peer, pool, _), _, leave) =
+        connector(fn() { with_pool(client.http(endpoint)) })
       process.send(monitors, process.monitor(pool))
       #(peer, leave)
     })
@@ -537,15 +550,16 @@ pub fn every_close_returns_once_the_client_has_ended_test() {
 
 pub fn close_from_the_header_callback_ends_the_call_test() {
   let peers = process.new_subject()
-  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:9/")
   let #(peer, pool, _) =
-    config
+    endpoint
     |> client.with_headers(fn() {
       let mine = process.new_subject()
       process.send(peers, mine)
       client.close(process.receive_forever(mine))
       []
     })
+    |> client.http
     |> with_pool
   let monitor = process.monitor(pool)
   let ended = process.new_subject()
@@ -559,14 +573,15 @@ pub fn close_from_the_header_callback_ends_the_call_test() {
 }
 
 pub fn ended_client_computes_no_headers_test() {
-  use config <- with_http
+  use endpoint <- with_endpoint
   let computed = process.new_subject()
   let peer =
-    config
+    endpoint
     |> client.with_headers(fn() {
       process.send(computed, Nil)
       []
     })
+    |> client.http
     |> connected
   client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
   |> stops_at_once("deadline", client.DeadlinePassed(client.NotSent))
@@ -578,11 +593,12 @@ pub fn ended_client_computes_no_headers_test() {
 // The host takes the connection and never answers the TLS handshake.
 pub fn connect_timeout_is_not_the_deadline_of_the_view_test() {
   let #(port, stop) = silent_listener()
-  let assert Ok(config) =
-    client.http("https://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(endpoint) =
+    client.endpoint("https://127.0.0.1:" <> int.to_string(port) <> "/")
   let peer =
-    config
-    |> client.with_connect_timeout(duration.milliseconds(100))
+    endpoint
+    |> client.with_http_client(client.Own(duration.milliseconds(100), None))
+    |> client.http
     |> connected
   let view = client.with_deadline(peer, deadline.after(duration.seconds(5)))
   let ended = client.TimedOut(client.NotSent)
@@ -614,15 +630,16 @@ pub fn stream_that_outlives_the_timeout_ends_by_its_deadline_test() {
 }
 
 pub fn http_call_that_ends_while_its_headers_are_computed_is_not_sent_test() {
-  use config <- with_http
+  use endpoint <- with_endpoint
   let blocked = fn(timeout) {
     let assert Ok(peer) =
-      config
-      |> client.with_timeout(duration.milliseconds(timeout))
+      endpoint
       |> client.with_headers(fn() {
         process.sleep(3000)
         []
       })
+      |> client.http
+      |> client.with_timeout(duration.milliseconds(timeout))
       |> client.connect
     peer
   }
@@ -645,4 +662,62 @@ pub fn http_call_that_ends_while_its_headers_are_computed_is_not_sent_test() {
       client.close(peer)
     })
   assert reason(peer) == client.ClientClosed(client.NotSent)
+}
+
+// A view only gets narrower: a library that sets its own deadline or token on a
+// client it was given cannot take away the application's.
+pub fn a_view_keeps_the_limits_it_already_has_test() {
+  use transport <- on_each_transport
+  let peer = transport.connect()
+  let late = deadline.after(duration.seconds(60))
+  let ended = client.DeadlinePassed(client.MaybeSent)
+  let soon = deadline.after(duration.milliseconds(300))
+  let view = peer |> client.with_deadline(soon) |> client.with_deadline(late)
+  let assert Error(error) = client.call(view, slow(), 1500)
+  assert client.reason(error) == ended as transport.name
+  let soon = deadline.after(duration.milliseconds(300))
+  let view = peer |> client.with_deadline(late) |> client.with_deadline(soon)
+  let assert Error(error) = client.call(view, slow(), 1500)
+  assert client.reason(error) == ended as transport.name
+
+  use first <- cancellation.with_token
+  use second <- cancellation.with_token
+  let view =
+    peer |> client.with_cancellation(first) |> client.with_cancellation(second)
+  let assert Ok(stream) = listen(view)
+  cancellation.cancel(first)
+  assert client.reason(end_of(stream)) == client.Cancelled(client.MaybeSent)
+    as transport.name
+  let assert Error(error) = client.discover(view)
+  assert client.reason(error) == client.Cancelled(client.NotSent)
+    as transport.name
+  client.close(peer)
+}
+
+// The application's limits on the client it lends end the calls of a Relay view
+// that has limits of its own.
+pub fn a_lent_client_keeps_its_own_limits_test() {
+  use endpoint <- with_endpoint
+  let assert Ok(gun) = http_gun.start(loopback())
+  use applications <- cancellation.with_token
+  use views <- cancellation.with_token
+  let late = deadline.after(duration.seconds(60))
+  let through = fn(gun) {
+    connected(lent(endpoint, gun))
+    |> client.with_deadline(late)
+    |> client.with_cancellation(views)
+  }
+
+  let brief =
+    gun
+    |> http_gun.with_deadline(deadline.after(duration.milliseconds(300)))
+    |> through
+  let assert Error(error) = client.call(brief, slow(), 1500)
+  assert client.reason(error) == client.TimedOut(client.MaybeSent)
+
+  let assert Ok(stream) =
+    gun |> http_gun.with_cancellation(applications) |> through |> listen
+  cancellation.cancel(applications)
+  assert client.reason(end_of(stream)) == client.Cancelled(client.MaybeSent)
+  http_gun.stop(gun)
 }

@@ -653,10 +653,11 @@ pub fn large_http_answer_costs_linear_work_test() {
     |> testing_http.script
     |> testing_http.matching(fn(_, _) { True })
   let assert Ok(gun) = testing_http.playback(script, gun_config.default())
-  let assert Ok(config) = client.http("http://127.0.0.1/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1/")
   let assert Ok(peer) =
-    config
-    |> client.with_http_client(gun)
+    endpoint
+    |> client.with_http_client(client.Lent(gun))
+    |> client.http
     |> client.with_max_response_bytes(30_000_000)
     |> client.connect
   let work =

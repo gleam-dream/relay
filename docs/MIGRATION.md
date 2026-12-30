@@ -23,18 +23,73 @@ The [changelog](https://github.com/gleam-dream/relay/blob/main/CHANGELOG.md) lis
 config |> client.with_http_client(http_gun.with_body_limit(gun, 100_000, http_gun.Fail))
 
 // After
-config |> client.with_http_client(gun) |> client.with_max_response_bytes(100_000)
+endpoint
+|> client.with_http_client(client.Lent(gun))
+|> client.http
+|> client.with_max_response_bytes(100_000)
 ```
 
 A body limit that stays on the HTTP Gun client ends a `listen` stream with `ResponseTooLarge` once the whole stream passes the limit. The keepalive comments that a server sends on a quiet stream count too.
 
+## An HTTP server is described by an endpoint
+
+**What changed.** `client.http` takes a `client.Endpoint` instead of a URL, and returns a `Config` instead of a `Result`. `client.endpoint(url)` reads the URL and returns the `Result`. The settings that only HTTP has now take and return an `Endpoint`: `with_headers`, `allow_plaintext_headers`, `with_listen_timeout` and `with_http_client`.
+
+`with_http_client` takes a `client.HttpClient`: `Lent(gun)` for your own HTTP Gun client, or `Own(connect_timeout:, ca_cert_file:)` for the one that Relay starts. `Own` replaces `with_ca_cert_file`, and `with_connect_timeout` for HTTP. `with_connect_timeout` now belongs to a stdio child: it takes and returns a `Command`.
+
+**Why.** Relay ignored these settings without an error where they had no effect. A stdio client took request headers and never sent them. A client on your own HTTP Gun client took a CA certificate file and a connect timeout, and used neither. None of this compiles now.
+
+**What to do.** Replace `client.http(url)` with `client.endpoint(url)`, set what only HTTP has, then call `client.http`. The other setters stay after it:
+
+```gleam
+// Before
+use config <- result.try(client.http(url))
+config
+|> client.with_headers(headers)
+|> client.with_timeout(duration.seconds(5))
+|> client.with_ca_cert_file("ca.pem")
+|> client.connect
+
+// After
+use endpoint <- result.try(client.endpoint(url))
+endpoint
+|> client.with_headers(headers)
+|> client.with_http_client(client.Own(
+  connect_timeout: duration.seconds(10),
+  ca_cert_file: Some("ca.pem"),
+))
+|> client.http
+|> client.with_timeout(duration.seconds(5))
+|> client.connect
+```
+
+Replace `client.with_http_client(config, gun)` with `client.with_http_client(endpoint, client.Lent(gun))`. If you also set a CA certificate file or a connect timeout there, it had no effect. Set it on your HTTP Gun client, or remove it. Remove the HTTP settings from a stdio or in-process client.
+
+## A client view keeps the limits it already has
+
+**What changed.** Of several deadlines set with `client.with_deadline` the earliest applies. `client.with_cancellation` adds a token, and any token of the view ends its operations. Before, the last deadline and the last token replaced the others. With `client.Lent`, a deadline and a token on your HTTP Gun client also stay in force when a Relay view has its own.
+
+**Why.** A library that set its own deadline or token on a client it was given removed the application's, and nothing reported it.
+
+**What to do.** The compiler does not find these places. Look for code that calls either function on a view that already has a deadline or a token, to give it a later deadline or another token. Start from the client without the limit instead:
+
+```gleam
+// Before: the second deadline replaced the first
+let brief = client.with_deadline(peer, soon)
+let long = client.with_deadline(brief, late)
+
+// After
+let brief = client.with_deadline(peer, soon)
+let long = client.with_deadline(peer, late)
+```
+
 ## A stdio child is described by a command
 
-**What changed.** `client.stdio` takes one `client.Command` instead of an executable and its arguments. Build the command with `client.command(executable, arguments)`. `client.with_environment` and `client.with_max_pending_calls` now take and return a `Command`, not a `Config`. So does the new `client.with_exit_grace`.
+**What changed.** `client.stdio` takes one `client.Command` instead of an executable and its arguments. Build the command with `client.command(executable, arguments)`. `client.with_environment`, `client.with_max_pending_calls` and `client.with_connect_timeout` now take and return a `Command`, not a `Config`. So does the new `client.with_exit_grace`.
 
 **Why.** Only a stdio child has these settings, but every `Config` took them. `with_max_pending_calls` did nothing on an HTTP or in-process client, and `connect` refused an environment there. Both mistakes no longer compile. Every caller of `stdio` gets a compile error on purpose, because [the life of the child changed too](#a-stdio-child-ends-with-its-client).
 
-**What to do.** Replace `client.stdio(executable, arguments)` with `client.command(executable, arguments) |> client.stdio`. Move `with_environment` and `with_max_pending_calls` before `client.stdio`. All other setters stay after it:
+**What to do.** Replace `client.stdio(executable, arguments)` with `client.command(executable, arguments) |> client.stdio`. Move `with_environment`, `with_max_pending_calls` and `with_connect_timeout` before `client.stdio`. All other setters stay after it:
 
 ```gleam
 // Before
@@ -53,7 +108,7 @@ client.command("my-server", ["--flag"])
 |> client.connect
 ```
 
-Remove these two setters from an HTTP or in-process client.
+Remove these setters from an in-process client. For the connect timeout of an HTTP client, see [above](#an-http-server-is-described-by-an-endpoint).
 
 An exhaustive `case` over `client.ConfigField` needs a branch for the new `ExitGrace`. `connect` returns `InvalidConfig(ExitGrace)` for a negative exit grace.
 

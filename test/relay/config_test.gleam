@@ -1,7 +1,7 @@
 import gleam/erlang/process
 import gleam/int
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/otp/static_supervisor as supervisor
 import gleam/result
 import gleam/string
@@ -43,8 +43,8 @@ fn url(port: Int) -> String {
 }
 
 fn connect_port(port: Int) -> client.Client {
-  let assert Ok(config) = client.http(url(port))
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url(port))
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   peer
 }
 
@@ -145,21 +145,21 @@ pub fn url_config_admits_only_supported_components_test() {
     "http://localhost/%A",
   ]
   |> list.each(fn(url) {
-    client.http(url)
+    client.endpoint(url)
     |> refused
     |> should.equal(Ok(client.Url))
   })
-  let assert Ok(_) = client.http("http://localhost")
-  let assert Ok(_) = client.http("HTTP://localhost/")
-  let assert Ok(_) = client.http("http://localhost:080/%61")
-  let assert Ok(_) = client.http("https://[::1]:443/%61")
+  let assert Ok(_) = client.endpoint("http://localhost")
+  let assert Ok(_) = client.endpoint("HTTP://localhost/")
+  let assert Ok(_) = client.endpoint("http://localhost:080/%61")
+  let assert Ok(_) = client.endpoint("https://[::1]:443/%61")
 }
 
 pub fn configured_http_lifecycle_test() {
   let assert Ok(running) = http.start(http.new(empty_server()))
-  let assert Ok(config) = client.http(url(http.port(running)))
+  let assert Ok(endpoint) = client.endpoint(url(http.port(running)))
   let config =
-    config
+    client.http(endpoint)
     |> client.with_timeout(duration.seconds(1))
     |> client.with_timeout(duration.seconds(3))
     |> client.with_max_response_bytes(65_536)
@@ -171,15 +171,21 @@ pub fn configured_http_lifecycle_test() {
   client.close(peer)
 
   // connect validates every setting before it starts anything.
-  client.connect(client.with_ca_cert_file(config, "ca.pem"))
+  let connect_own = fn(connect_timeout, ca_cert_file) {
+    endpoint
+    |> client.with_http_client(client.Own(connect_timeout:, ca_cert_file:))
+    |> client.http
+    |> client.connect
+  }
+  connect_own(duration.seconds(1), Some("ca.pem"))
   |> refused
   |> should.equal(Ok(client.CaCertFile))
+  connect_own(duration.milliseconds(0), None)
+  |> refused
+  |> should.equal(Ok(client.ConnectTimeout))
   client.connect(client.with_timeout(config, duration.milliseconds(0)))
   |> refused
   |> should.equal(Ok(client.RequestTimeout))
-  client.connect(client.with_connect_timeout(config, duration.milliseconds(0)))
-  |> refused
-  |> should.equal(Ok(client.ConnectTimeout))
   client.connect(client.with_max_response_bytes(config, 0))
   |> refused
   |> should.equal(Ok(client.MaxResponseBytes))
@@ -199,9 +205,12 @@ pub fn http_connect_is_lazy_test() {
   // Keep the port bound without listening through the whole call. This
   // avoids racing a stopped listener's socket closure or port reuse.
   use port <- with_unlistened_port
-  let assert Ok(config) = client.http(url(port))
+  let assert Ok(endpoint) = client.endpoint(url(port))
   let assert Ok(peer) =
-    client.connect(client.with_connect_timeout(config, duration.seconds(1)))
+    endpoint
+    |> client.with_http_client(client.Own(duration.seconds(1), None))
+    |> client.http
+    |> client.connect
   let assert Error(error) = client.discover(peer)
   // A bound socket without a listener can refuse or time out, depending on
   // the OS. Both must preserve evidence that no request was sent.
@@ -232,9 +241,9 @@ pub fn stdio_config_validates_and_hides_its_command_test() {
   let assert Ok(peer) =
     connect(client.with_exit_grace(command, duration.seconds(0)))
   client.close(peer)
-  client.connect(client.with_ca_cert_file(config, "ca.pem"))
+  connect(client.with_connect_timeout(command, duration.seconds(0)))
   |> refused
-  |> should.equal(Ok(client.CaCertFile))
+  |> should.equal(Ok(client.ConnectTimeout))
   client.connect(client.with_timeout(config, duration.milliseconds(0)))
   |> refused
   |> should.equal(Ok(client.RequestTimeout))
@@ -263,12 +272,18 @@ pub fn configured_https_lifecycle_and_invalid_listener_test() {
       "test/fixtures/tls/localhost.key",
     )
     |> http.start()
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "https://localhost:" <> int.to_string(http.port(running)) <> "/",
     )
-  let config = client.with_ca_cert_file(config, "test/fixtures/tls/root-ca.crt")
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(peer) =
+    endpoint
+    |> client.with_http_client(client.Own(
+      connect_timeout: duration.seconds(10),
+      ca_cert_file: Some("test/fixtures/tls/root-ca.crt"),
+    ))
+    |> client.http
+    |> client.connect
   let assert Ok(_) = client.discover(peer)
   client.close(peer)
   http.stop(running)

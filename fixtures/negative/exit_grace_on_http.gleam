@@ -5,6 +5,7 @@ import gleam/time/duration
 import relay/client
 
 pub fn invalid() -> Result(client.Command, client.Error) {
-  use config <- result.map(client.http("https://mcp.example.com/mcp"))
+  use endpoint <- result.map(client.endpoint("https://mcp.example.com/mcp"))
+  let config = client.http(endpoint)
   client.with_exit_grace(config, duration.seconds(60))
 }

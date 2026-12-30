@@ -116,8 +116,9 @@ fn start_chunked_server(
 }
 
 fn connect_port(port: Int) -> client.Client {
-  let assert Ok(config) =
-    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(endpoint) =
+    client.endpoint("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let config = client.http(endpoint)
   let assert Ok(peer) = client.connect(config)
   peer
 }
@@ -167,8 +168,9 @@ pub fn call_finds_a_response_whose_blank_line_ends_in_the_next_chunk_test() {
         "\n",
       ]
     })
-  let assert Ok(config) =
-    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(endpoint) =
+    client.endpoint("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let config = client.http(endpoint)
   let assert Ok(peer) =
     config |> client.with_timeout(duration.seconds(2)) |> client.connect
 

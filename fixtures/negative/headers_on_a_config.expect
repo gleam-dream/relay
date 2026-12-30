@@ -1,0 +1,7 @@
+# A setting that only HTTP has must not compile on a stdio config.
+Type mismatch
+client.with_headers(config, fn() { [#("authorization", "Bearer token")] })
+Expected type:
+client.Endpoint
+Found type:
+client.Config

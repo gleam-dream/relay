@@ -17,6 +17,39 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   The [migration guide](docs/MIGRATION.md#relay-needs-http-gun-06) shows what to
   change.
 
+- **`client.http` takes a `client.Endpoint`, so every call of it must change.**
+  `client.endpoint(url)` reads the URL and returns the `Result`; `client.http`
+  turns the endpoint into a `Config`. `with_headers`, `allow_plaintext_headers`,
+  `with_listen_timeout` and `with_http_client` are settings of the endpoint and
+  come before `http`:
+
+  ```gleam
+  // Before
+  use config <- result.try(client.http(url))
+  config |> client.with_headers(headers) |> client.connect
+
+  // After
+  use endpoint <- result.try(client.endpoint(url))
+  endpoint |> client.with_headers(headers) |> client.http |> client.connect
+  ```
+
+  Before, a stdio client took request headers and never sent them. The
+  [migration guide](docs/MIGRATION.md#an-http-server-is-described-by-an-endpoint)
+  shows what to change.
+
+- **`client.with_http_client` takes `Lent(gun)` or
+  `Own(connect_timeout:, ca_cert_file:)`, and `client.with_ca_cert_file` is
+  removed.** With your own HTTP Gun client, Relay ignored a CA certificate file
+  and a connect timeout. Now you give either your client or the settings of
+  Relay's.
+- **`client.with_connect_timeout` is a setting of a stdio child** and takes a
+  `client.Command`. For HTTP it is a field of `Own`.
+- **`client.with_deadline` keeps the earliest deadline, and
+  `client.with_cancellation` adds a token.** Before, the last call replaced what
+  the view had, so a library could remove the application's limit. The compiler
+  does not find code that relied on it: see the
+  [migration guide](docs/MIGRATION.md#a-client-view-keeps-the-limits-it-already-has).
+
 ### Added
 
 - `client.with_exit_grace(command, duration)` sets how long a stdio child may take
@@ -35,8 +68,8 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   that passed the limit also completed it.
 - **`client.stdio` takes a `client.Command`, so every call of it must change.**
   `client.command(executable, arguments)` builds one. `with_environment`,
-  `with_max_pending_calls` and `with_exit_grace` are settings of the command and
-  come before `stdio`. All other setters stay after it:
+  `with_max_pending_calls`, `with_connect_timeout` and `with_exit_grace` are
+  settings of the command and come before `stdio`. All other setters stay after it:
 
   ```gleam
   // Before

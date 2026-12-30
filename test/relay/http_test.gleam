@@ -211,8 +211,9 @@ fn connect(listener: http.Handler(context)) -> client.Client {
 }
 
 fn connect_port(port: Int) -> client.Client {
-  let assert Ok(config) =
-    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(endpoint) =
+    client.endpoint("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let config = client.http(endpoint)
   let assert Ok(peer) = client.connect(config)
   peer
 }
@@ -1495,13 +1496,14 @@ fn connect_as(
   listener: http.Handler(context),
   caller: String,
 ) -> client.Client {
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
   let assert Ok(peer) =
-    config
+    endpoint
     |> client.with_headers(fn() { [#("x-caller", caller)] })
+    |> client.http
     |> client.connect
   peer
 }
@@ -1617,10 +1619,11 @@ pub fn listen_streams_outlive_the_request_timeout_test() {
     http.new(echo_server())
     |> http.with_sse_keepalive(duration.milliseconds(50))
     |> started
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
+  let config = client.http(endpoint)
   let assert Ok(peer) =
     config
     |> client.with_timeout(duration.milliseconds(300))
@@ -1644,13 +1647,14 @@ pub fn listen_streams_end_at_the_listen_timeout_test() {
     http.new(echo_server())
     |> http.with_sse_keepalive(duration.milliseconds(50))
     |> started
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
   let assert Ok(peer) =
-    config
+    endpoint
     |> client.with_listen_timeout(duration.milliseconds(300))
+    |> client.http
     |> client.connect
   let assert Ok(subscription) =
     client.listen(peer, [subscriptions.ToolsListChanged])
@@ -1670,14 +1674,15 @@ pub fn ordinary_calls_follow_the_request_timeout_not_the_listen_timeout_test() {
       Ok("done")
     })
   let listener = http.new(server.new([pause])) |> started
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
   let assert Ok(peer) =
-    config
-    |> client.with_timeout(duration.seconds(5))
+    endpoint
     |> client.with_listen_timeout(duration.milliseconds(300))
+    |> client.http
+    |> client.with_timeout(duration.seconds(5))
     |> client.connect
 
   // The call takes longer than the listen timeout and well within the
@@ -1690,10 +1695,11 @@ pub fn ordinary_calls_follow_the_request_timeout_not_the_listen_timeout_test() {
 }
 
 pub fn listen_timeout_must_be_positive_test() {
-  let assert Ok(config) = client.http("http://127.0.0.1:1/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:1/")
   let assert Error(error) =
-    config
+    endpoint
     |> client.with_listen_timeout(duration.milliseconds(0))
+    |> client.http
     |> client.connect
   client.describe_error(error)
   |> string.contains("the listen timeout")
@@ -2056,10 +2062,11 @@ pub fn uncorrelated_client_mints_the_call_correlation_test() {
     })
   let seen = process.new_subject()
   let listener = http.new(server.new([seen_tool(seen)])) |> started
-  let assert Ok(config) =
-    client.http(
+  let assert Ok(endpoint) =
+    client.endpoint(
       "http://127.0.0.1:" <> int.to_string(http.port(listener)) <> "/",
     )
+  let config = client.http(endpoint)
   let assert Ok(peer) =
     config |> client.with_label("minting-client") |> client.connect
 

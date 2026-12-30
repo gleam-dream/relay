@@ -142,8 +142,9 @@ fn start_recording_server(seen: Subject(String)) -> Int {
 pub fn client_sends_a_plain_name_as_it_is_and_encodes_the_rest_test() {
   let seen = process.new_subject()
   let port = start_recording_server(seen)
-  let assert Ok(config) =
-    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(endpoint) =
+    client.endpoint("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let config = client.http(endpoint)
   let assert Ok(peer) = client.connect(config)
 
   let assert Ok(_) = client.read_resource(peer, spaced)
@@ -323,7 +324,7 @@ fn mirrored_definition(
 /// this schema. Each `tools/call` reports its `Mcp-Param-*` headers to `seen`.
 fn with_mirroring_peer(
   schema: value.Value,
-  configure: fn(client.Config) -> client.Config,
+  configure: fn(client.Endpoint) -> client.Config,
   use_peer: fn(client.Client, Subject(List(#(String, String)))) -> Nil,
 ) -> Nil {
   let definition = mirrored_definition(schema)
@@ -377,16 +378,12 @@ fn with_mirroring_peer(
     })
     |> mist.start
   let assert Ok(port) = process.receive(ports, 2000)
-  let assert Ok(config) =
-    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
-  let assert Ok(peer) = client.connect(configure(config))
+  let assert Ok(endpoint) =
+    client.endpoint("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(peer) = client.connect(configure(endpoint))
   use_peer(peer, seen)
   client.close(peer)
   http.stop(relay)
-}
-
-fn unchanged(config: client.Config) -> client.Config {
-  config
 }
 
 fn integer(value: Int) -> value.Value {
@@ -402,7 +399,7 @@ fn ran(outcome: Result(client.ToolResult(output), client.Error)) -> Bool {
 }
 
 pub fn client_headers_are_admitted_by_the_endpoint_test() {
-  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), client.http)
   let call = fn(arguments) {
     let outcome =
       client.call(
@@ -447,7 +444,7 @@ pub fn client_headers_are_admitted_by_the_endpoint_test() {
 }
 
 pub fn client_mirrors_the_arguments_of_a_discovered_tool_test() {
-  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), client.http)
   let assert Ok(tools) = client.list_tools(peer)
   let assert Ok(declaration) =
     list.find(tools, fn(found) { found.name == "mirrored" })
@@ -460,10 +457,9 @@ pub fn client_mirrors_the_arguments_of_a_discovered_tool_test() {
 }
 
 pub fn client_repeats_parameter_headers_when_it_resumes_test() {
-  use peer, seen <- with_mirroring_peer(
-    mirrored_schema(),
-    client.with_input_methods(_, [tool.Elicitation]),
-  )
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), fn(endpoint) {
+    client.http(endpoint) |> client.with_input_methods([tool.Elicitation])
+  })
   let paused =
     tool.define("paused", raw_object(), codec.string())
     |> tool.with_input_schema(mirrored_schema())
@@ -478,7 +474,7 @@ pub fn client_repeats_parameter_headers_when_it_resumes_test() {
 }
 
 pub fn client_refuses_an_integer_no_header_may_carry_test() {
-  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), client.http)
   let assert Error(error) =
     client.call(
       peer,
@@ -490,10 +486,11 @@ pub fn client_refuses_an_integer_no_header_may_carry_test() {
 }
 
 pub fn caller_headers_replace_parameter_headers_test() {
-  use peer, seen <- with_mirroring_peer(
-    mirrored_schema(),
-    client.with_headers(_, fn() { [#("mcp-param-region", "us")] }),
-  )
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), fn(endpoint) {
+    endpoint
+    |> client.with_headers(fn() { [#("mcp-param-region", "us")] })
+    |> client.http
+  })
   let _ =
     client.call(
       peer,
@@ -705,8 +702,9 @@ fn over_http(use_peer: fn(client.Client) -> Nil) -> Nil {
     })
     |> mist.start
   let assert Ok(port) = process.receive(ports, 2000)
-  let assert Ok(config) =
-    client.http("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let assert Ok(endpoint) =
+    client.endpoint("http://127.0.0.1:" <> int.to_string(port) <> "/")
+  let config = client.http(endpoint)
   let assert Ok(peer) =
     config |> client.with_label("foreign-http") |> client.connect
   use_peer(peer)
@@ -821,7 +819,7 @@ pub fn http_calls_refuse_only_tools_with_invalid_annotations_test() {
 }
 
 pub fn a_refused_tool_is_never_sent_test() {
-  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), client.http)
   let refused = declaration_of(#("mirrored", one(annotated("number", "Ratio"))))
   let assert Error(error) =
     client.call_discovered(peer, refused, value.Object([]))
@@ -830,7 +828,7 @@ pub fn a_refused_tool_is_never_sent_test() {
 }
 
 pub fn client_refuses_a_value_that_has_no_header_form_test() {
-  use peer, seen <- with_mirroring_peer(mirrored_schema(), unchanged)
+  use peer, seen <- with_mirroring_peer(mirrored_schema(), client.http)
   let assert Ok(half) = number.parse("0.5", number.default_limits())
   list.each([value.Number(half), value.Array([]), value.Object([])], fn(count) {
     let assert Error(error) =

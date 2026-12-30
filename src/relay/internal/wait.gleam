@@ -5,14 +5,15 @@
 import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import http_gun/cancellation.{type Token}
 
-/// When to stop waiting: at a monotonic millisecond, or once a token is
-/// cancelled.
+/// When to stop waiting: at a monotonic millisecond, or once any of the tokens
+/// is cancelled.
 pub type Limit {
-  Limit(until: Option(Int), cancellation: Option(Token))
+  Limit(until: Option(Int), tokens: List(Token))
 }
 
 /// Why a wait ended without an answer.
@@ -25,7 +26,7 @@ pub type Ended {
   Expired
 }
 
-pub const unlimited = Limit(None, None)
+pub const unlimited = Limit(None, [])
 
 /// The longest timer Erlang accepts, about 49 days.
 pub const longest_ms = 4_294_967_295
@@ -70,9 +71,9 @@ pub fn receive(
 ) -> Result(a, Ended) {
   let left =
     option.map(limit.until, fn(at) { int.clamp(at - now(), 0, longest_ms) })
-  let slice = case limit.cancellation {
-    Some(_) -> int.min(poll_ms, option.unwrap(left, poll_ms))
-    None -> option.unwrap(left, longest_ms)
+  let slice = case limit.tokens {
+    [] -> option.unwrap(left, longest_ms)
+    _ -> int.min(poll_ms, option.unwrap(left, poll_ms))
   }
   case is_cancelled(limit) {
     True -> Error(Cancelled)
@@ -99,8 +100,5 @@ pub fn ended(limit: Limit) -> Option(Ended) {
 }
 
 fn is_cancelled(limit: Limit) -> Bool {
-  case limit.cancellation {
-    Some(token) -> cancellation.is_cancelled(token)
-    None -> False
-  }
+  list.any(limit.tokens, cancellation.is_cancelled)
 }
