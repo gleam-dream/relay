@@ -376,18 +376,34 @@ pub fn a_close_after_the_child_exits_returns_at_once_test_() -> #(
 pub fn the_exit_grace_is_a_setting_test_() -> #(Atom, Int, fn() -> Nil) {
   use <- seconds(30)
   let done = new_file()
+  let finishing_runs = done <> "-finishing"
+  let quick_runs = done <> "-quick"
   let grace = client.with_exit_grace(_, duration.milliseconds(1500))
   let #(hanging, hanging_group) = start(grace(shell(hangs)))
   let #(finishing, finishing_group) =
     client.command("/bin/sh", [
       "-c",
-      "cat >/dev/null; sleep 1; echo finished >\"$0\"",
+      "echo runs >\"$1\"; cat >/dev/null; sleep 1; echo finished >\"$0\"",
       done,
+      finishing_runs,
     ])
     |> grace
     |> start
   // This one ends with its input, so nothing of it stays for the ten seconds.
-  let #(quick, quick_group) = start(shell("cat >/dev/null"))
+  let #(quick, quick_group) =
+    client.command("/bin/sh", [
+      "-c",
+      "echo runs >\"$0\"; cat >/dev/null",
+      quick_runs,
+    ])
+    |> start
+  // A client that closes before its launcher has started the program leaves only
+  // the launcher, which then keeps the whole grace.
+  assert wait_until(25, fn() {
+    list.all([finishing_runs, quick_runs], fn(file) {
+      read_file(file) == Ok("runs\n")
+    })
+  })
   close(quick)
   close(hanging)
   close(finishing)
