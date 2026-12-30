@@ -63,10 +63,12 @@ pub fn headers_reach_the_server() -> Nil {
     })
     |> http.start
   let url = "http://127.0.0.1:" <> int.to_string(http.port(mcp)) <> "/"
-  let assert Ok(config) = client.http(url)
-  let config =
-    client.with_headers(config, fn() { [#("x-demo", "from-client")] })
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(peer) =
+    endpoint
+    |> client.with_headers(fn() { [#("x-demo", "from-client")] })
+    |> client.http
+    |> client.connect
   let definition = tool.define("header", no_input(), codec.string())
   let assert Ok(client.Succeeded("from-client", _)) =
     client.call(peer, definition, Nil)

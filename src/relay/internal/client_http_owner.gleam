@@ -46,7 +46,7 @@ type State {
     worker: Option(#(Pid, process.Monitor)),
     phase: Phase,
     opening_deadline: Int,
-    cancellation: Option(Token),
+    tokens: List(Token),
   )
 }
 
@@ -93,7 +93,7 @@ fn ended(pid: Pid, after: fn() -> Nil) -> Nil {
 pub fn acquire(
   headers: fn() -> List(#(String, String)),
   opening_deadline: Int,
-  cancellation: Option(Token),
+  tokens: List(Token),
   peer: Option(Pid),
 ) -> Result(#(List(#(String, String)), Owner), Failure) {
   let caller = process.self()
@@ -115,7 +115,7 @@ pub fn acquire(
           None,
           Acquiring(reply),
           opening_deadline,
-          cancellation,
+          tokens,
         )
       // No headers are computed for a call that has already ended.
       use <- bool.lazy_guard(failure(state) != None, fn() { loop(state) })
@@ -155,10 +155,10 @@ fn ask(
 
 fn limit(state: State) -> wait.Limit {
   case state.phase {
-    // HTTP Gun keeps the deadline and the token of an established stream.
+    // HTTP Gun keeps the deadline and the tokens of an established stream.
     Streaming | Stopped(_) -> wait.unlimited
     Acquiring(_) | Opening ->
-      wait.Limit(Some(state.opening_deadline), state.cancellation)
+      wait.Limit(Some(state.opening_deadline), state.tokens)
   }
 }
 

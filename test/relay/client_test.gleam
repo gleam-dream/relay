@@ -239,8 +239,8 @@ fn url_of(handler: http.Handler(context)) -> String {
 }
 
 fn connect_url(url: String) -> client.Client {
-  let assert Ok(config) = client.http(url)
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   peer
 }
 
@@ -445,10 +445,11 @@ pub fn protected_server_answers_401_with_its_challenge_test() {
   client.close(anonymous)
 
   // A good token gets through.
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
   let assert Ok(authorized) =
-    config
+    endpoint
     |> client.with_headers(fn() { [#("authorization", "Bearer good")] })
+    |> client.http
     |> client.connect
   let assert Ok(client.Succeeded("hi Ada", _)) =
     client.call(authorized, echo_definition(), "Ada")
@@ -470,11 +471,12 @@ pub fn protected_server_answers_401_with_its_challenge_test() {
     })
   let assert Ok(tokens) = process.receive(ready, 1000)
   let assert Ok(refreshing) =
-    config
+    endpoint
     |> client.with_headers(fn() {
       let token = process.call(tokens, 1000, fn(reply) { reply })
       [#("authorization", "Bearer " <> token)]
     })
+    |> client.http
     |> client.connect
   let assert Error(client.HttpStatus(401, Some(rejected))) =
     client.discover(refreshing) |> reason_support.of
@@ -688,8 +690,8 @@ pub fn in_process_work_that_already_ended_starts_no_handler_test() {
 // Nothing listens on this port, so a request that was tried would fail to
 // connect instead.
 pub fn http_work_that_already_ended_is_not_sent_test() {
-  let assert Ok(config) = client.http("http://127.0.0.1:1/mcp")
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:1/mcp")
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   let wanted = [subscriptions.ToolsListChanged]
   let expired =
     client.with_deadline(peer, deadline.after(duration.milliseconds(0)))
@@ -1136,7 +1138,8 @@ pub fn http_client_discovery_and_typed_calls_test() {
   let assert True = discovered == exact
 
   // A short client timeout ends a slow call.
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let config = client.http(endpoint)
   let assert Ok(timeout_peer) =
     config
     |> client.with_timeout(duration.milliseconds(300))
@@ -1262,7 +1265,8 @@ pub fn admitted_definition_uses_plain_mcp_errors_and_typed_client_call_test() {
 pub fn call_discovered_and_listing_bounds_are_explicit_test() {
   let observed = process.new_subject()
   let #(handler, url) = start_http(local_server(observed))
-  let assert Ok(base) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let base = client.http(endpoint)
   let assert Ok(peer) = client.connect(base)
   let assert Ok(declarations) = client.list_tools(peer)
   let assert [echo_declaration] =
@@ -1328,8 +1332,22 @@ pub fn repeated_listing_cursor_is_malformed_test() {
   client.close(peer)
 }
 
+fn trusting(
+  endpoint: client.Endpoint,
+  ca_cert_file: String,
+) -> client.Endpoint {
+  client.with_http_client(
+    endpoint,
+    client.Own(
+      connect_timeout: duration.seconds(10),
+      ca_cert_file: Some(ca_cert_file),
+    ),
+  )
+}
+
 pub fn invalid_configuration_fails_before_transport_start_test() {
-  let assert Ok(http_config) = client.http("http://127.0.0.1/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1/")
+  let http_config = client.http(endpoint)
   let assert Error(client.InvalidConfig(client.ListingLimits)) =
     http_config
     |> client.with_listing_limits(0, 1)
@@ -1347,8 +1365,15 @@ pub fn invalid_configuration_fails_before_transport_start_test() {
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.ConnectTimeout)) =
-    http_config
+    endpoint
+    |> client.with_http_client(client.Own(duration.milliseconds(0), None))
+    |> client.http
+    |> client.connect
+    |> reason_support.of
+  let assert Error(client.InvalidConfig(client.ConnectTimeout)) =
+    client.command("/bin/echo", [])
     |> client.with_connect_timeout(duration.milliseconds(0))
+    |> client.stdio
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.MaxResponseBytes)) =
@@ -1363,16 +1388,17 @@ pub fn invalid_configuration_fails_before_transport_start_test() {
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.CaCertFile)) =
-    http_config
-    |> client.with_ca_cert_file("test/fixtures/tls/root-ca.crt")
+    endpoint
+    |> trusting("test/fixtures/tls/root-ca.crt")
+    |> client.http
     |> client.connect
     |> reason_support.of
   let assert Error(client.InvalidConfig(client.Url)) =
-    client.http("ftp://x/") |> reason_support.of
+    client.endpoint("ftp://x/") |> reason_support.of
   let assert Error(client.InvalidConfig(client.Url)) =
-    client.http("http://127.0.0.1/?query") |> reason_support.of
+    client.endpoint("http://127.0.0.1/?query") |> reason_support.of
   let assert Error(client.InvalidConfig(client.Url)) =
-    client.http("http://user@127.0.0.1/") |> reason_support.of
+    client.endpoint("http://user@127.0.0.1/") |> reason_support.of
 }
 
 pub fn configured_large_structured_response_uses_client_parser_bound_test() {
@@ -1386,7 +1412,8 @@ pub fn configured_large_structured_response_uses_client_parser_bound_test() {
       )
       |> http.with_max_response_bytes(30_000_000),
     )
-  let assert Ok(config) = client.http(url_of(handler))
+  let assert Ok(endpoint) = client.endpoint(url_of(handler))
+  let config = client.http(endpoint)
   let assert Ok(peer) =
     config
     |> client.with_max_response_bytes(30_000_000)
@@ -1408,10 +1435,10 @@ pub fn request_over_the_http_limits_is_not_sent_test() {
     |> http.new
     |> http.with_max_body_bytes(4_000_000)
     |> http.start
-  let assert Ok(config) = client.http(url_of(listener))
+  let assert Ok(endpoint) = client.endpoint(url_of(listener))
   let large = string.repeat("x", 1_048_576)
 
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   let assert Error(refused) = client.call(peer, definition, large)
   let assert client.InvalidArguments(detail) = client.reason(refused)
   assert string.contains(detail, "1048576") as detail
@@ -1426,7 +1453,11 @@ pub fn request_over_the_http_limits_is_not_sent_test() {
     )
     |> gun_config.with_max_request_body_bytes(4_000_000)
     |> http_gun.start
-  let assert Ok(peer) = config |> client.with_http_client(gun) |> client.connect
+  let assert Ok(peer) =
+    endpoint
+    |> client.with_http_client(client.Lent(gun))
+    |> client.http
+    |> client.connect
   let assert Ok(client.Succeeded(1_048_576, _)) =
     client.call(peer, definition, large)
   client.close(peer)
@@ -1455,10 +1486,11 @@ pub fn the_response_limit_counts_a_whole_streamed_answer_test() {
       |> gun_testing.script
       |> gun_testing.matching(fn(_, _) { True })
       |> gun_testing.playback(gun_config.default())
-    let assert Ok(config) = client.http("http://127.0.0.1/")
+    let assert Ok(endpoint) = client.endpoint("http://127.0.0.1/")
     let assert Ok(peer) =
-      config
-      |> client.with_http_client(limit_gun(gun))
+      endpoint
+      |> client.with_http_client(client.Lent(limit_gun(gun)))
+      |> client.http
       |> limit_relay
       |> client.connect
     let failure = client.discover(peer) |> reason_support.of
@@ -1488,21 +1520,22 @@ pub fn a_body_limit_of_the_callers_client_ends_a_listen_stream_test() {
       destination.default() |> destination.allow_loopback,
     )
     |> http_gun.start
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let lent = fn(gun) {
+    endpoint |> client.with_http_client(client.Lent(gun)) |> client.http
+  }
   let listen = fn(config) {
     let assert Ok(peer) = client.connect(config)
     let assert Ok(subscription) =
       client.listen(peer, [subscriptions.ToolsListChanged])
     #(peer, subscription)
   }
-  let #(limited, ending) =
-    config
-    |> client.with_http_client(http_gun.with_body_limit(gun, 600))
-    |> listen
+  let #(limited, ending) = listen(lent(http_gun.with_body_limit(gun, 600)))
   // Relay's own limit is for each event, so these streams pass 600 bytes.
-  let config = client.with_max_response_bytes(config, 600)
-  let #(open, lasting) = config |> client.with_http_client(gun) |> listen
-  let #(owned, also_lasting) = listen(config)
+  let #(open, lasting) =
+    lent(gun) |> client.with_max_response_bytes(600) |> listen
+  let #(owned, also_lasting) =
+    client.http(endpoint) |> client.with_max_response_bytes(600) |> listen
 
   churn(handler, 10)
 
@@ -1520,7 +1553,8 @@ pub fn a_body_limit_of_the_callers_client_ends_a_listen_stream_test() {
 // The first event acknowledges the subscription. It arrives in one piece.
 pub fn a_listen_event_over_the_limit_ends_the_stream_test() {
   let #(handler, url) = start_http(server.new([]))
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let config = client.http(endpoint)
   let assert Ok(peer) =
     config |> client.with_max_response_bytes(50) |> client.connect
   let assert Error(client.ResponseTooLarge(50)) =
@@ -1530,10 +1564,13 @@ pub fn a_listen_event_over_the_limit_ends_the_stream_test() {
 }
 
 pub fn headers_over_the_http_limits_are_not_sent_test() {
-  let assert Ok(config) = client.http("http://127.0.0.1:9/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:9/")
   let refusal = fn(headers) {
     let assert Ok(peer) =
-      config |> client.with_headers(fn() { headers }) |> client.connect
+      endpoint
+      |> client.with_headers(fn() { headers })
+      |> client.http
+      |> client.connect
     let refused = client.discover(peer) |> reason_support.of
     client.close(peer)
     refused
@@ -1592,7 +1629,8 @@ fn continuation_server() -> #(
 pub fn discovered_and_typed_tool_continuations_retain_state_test() {
   let #(service, definition) = continuation_server()
   let #(handler, url) = start_http(service)
-  let assert Ok(base) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let base = client.http(endpoint)
 
   // A client that advertises no input method sees no requests.
   let assert Ok(unconfigured) = client.connect(base)
@@ -1759,13 +1797,14 @@ pub fn http_client_uses_explicit_ca_for_tls_test() {
       ),
     )
   let url = "https://localhost:" <> int.to_string(http.port(handler)) <> "/"
-  let assert Ok(config) = client.http(url)
-  let assert Ok(untrusted) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(untrusted) = client.connect(client.http(endpoint))
   let assert Error(_) = client.discover(untrusted)
   client.close(untrusted)
   let assert Ok(trusted) =
-    config
-    |> client.with_ca_cert_file("test/fixtures/tls/root-ca.crt")
+    endpoint
+    |> trusting("test/fixtures/tls/root-ca.crt")
+    |> client.http
     |> client.connect
   let assert Ok(discovery) = client.discover(trusted)
   let assert True = list.contains(discovery.supported_versions, "2026-07-28")
@@ -2098,7 +2137,8 @@ pub fn http_streamed_call_outlives_the_peer_graceful_close_window_test_() {
         |> http.with_request_timeout(duration.seconds(40))
         |> http.with_sse_keepalive(duration.seconds(1)),
       )
-    let assert Ok(config) = client.http(url)
+    let assert Ok(endpoint) = client.endpoint(url)
+    let config = client.http(endpoint)
     let assert Ok(peer) =
       config |> client.with_timeout(duration.seconds(40)) |> client.connect
     let assert Ok(client.Succeeded("done Ada", _)) =
@@ -2572,7 +2612,8 @@ fn labelled(config: client.Config, label: String) -> client.Client {
 }
 
 fn labelled_url(url: String, label: String) -> client.Client {
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let config = client.http(endpoint)
   labelled(config, label)
 }
 
@@ -2718,7 +2759,8 @@ pub fn transport_failures_expose_the_call_correlation_test() {
 
   // A response over the limit.
   let #(handler, url) = start_http(server.new([]))
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let config = client.http(endpoint)
   let bounded = labelled(client.with_max_response_bytes(config, 8), "too-large")
   let #(outcome, sent) =
     with_call_events("too-large", fn() { client.discover(bounded) })
@@ -2933,9 +2975,10 @@ pub fn errors_before_a_request_carry_a_correlation_test() {
   let assert 32 = string.length(text_of(first))
 
   // `connect` and `http` fail before any call: the correlation is fresh.
-  let assert Error(bad_url) = client.http("ftp://x/")
+  let assert Error(bad_url) = client.endpoint("ftp://x/")
   let assert client.InvalidConfig(client.Url) = client.reason(bad_url)
-  let assert Ok(config) = client.http("http://127.0.0.1:1/")
+  let assert Ok(endpoint) = client.endpoint("http://127.0.0.1:1/")
+  let config = client.http(endpoint)
   let assert Error(bad_setting) =
     client.connect(client.with_listing_limits(config, 0, 1))
   let assert client.InvalidConfig(client.ListingLimits) =
@@ -2994,7 +3037,8 @@ pub fn failures_after_the_response_expose_the_call_correlation_test() {
   // A resume with the wrong answers, and an input method never advertised.
   let #(service, definition) = continuation_server()
   let #(handler, url) = start_http(service)
-  let assert Ok(config) = client.http(url)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let config = client.http(endpoint)
   let assert Ok(inputs) =
     config
     |> client.with_input_methods([tool.Elicitation])

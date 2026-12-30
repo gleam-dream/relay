@@ -106,8 +106,8 @@ pub fn serve_and_call() -> Nil {
   let assert Ok(mcp) = http.start(http.new(service))
   let url = "http://127.0.0.1:" <> int.to_string(http.port(mcp)) <> "/"
 
-  let assert Ok(config) = client.http(url)
-  let assert Ok(peer) = client.connect(config)
+  let assert Ok(endpoint) = client.endpoint(url)
+  let assert Ok(peer) = client.connect(client.http(endpoint))
   let assert Ok(client.Succeeded("Hello, Ada!", _)) =
     client.call(peer, greet(), "Ada")
   client.close(peer)

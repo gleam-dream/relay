@@ -1,10 +1,15 @@
 //// An MCP client for the `2026-07-28` revision, over Streamable HTTP, a
 //// local stdio child process, or a server in the same VM.
 ////
-//// Build a `Config` with `http(url)`, `command(executable, arguments) |> stdio`
-//// or `in_process(server, context)`, adjust it with the `with_*` setters, and
-//// `connect`. Settings that only a child process has are set on the `Command`,
-//// before `stdio`. Then:
+//// Say where the server is, make a `Config` of it, and `connect`:
+////
+//// - `endpoint(url)`, then `http`;
+//// - `command(executable, arguments)`, then `stdio`;
+//// - `in_process(server, context)`.
+////
+//// Settings that only HTTP has are set on the `Endpoint`, before `http`, and
+//// those that only a child process has on the `Command`, before `stdio`. The
+//// settings that every client has are set on the `Config`. Then:
 ////
 //// - `call(client, definition, input)` calls a tool with the same
 ////   `relay/tool.Definition` the server registered, and decodes its output;
@@ -48,8 +53,8 @@
 //// pub fn greet(
 ////   greet: tool.Definition(String, String),
 //// ) -> Result(String, client.Error) {
-////   use config <- result.try(client.http("http://127.0.0.1:3000/"))
-////   use peer <- result.try(client.connect(config))
+////   use endpoint <- result.try(client.endpoint("http://127.0.0.1:3000/"))
+////   use peer <- result.try(client.http(endpoint) |> client.connect)
 ////   let outcome = client.call(peer, greet, "Ada")
 ////   client.close(peer)
 ////   case outcome {
@@ -63,15 +68,16 @@
 //// | Setting | Default | Setter |
 //// | --- | --- | --- |
 //// | request timeout | 30 s | `with_timeout`, per call `with_deadline` |
-//// | connect | 10 s | `with_connect_timeout` |
-//// | HTTP listen stream lifetime | 1 h | `with_listen_timeout`, per call `with_deadline` |
+//// | connect over HTTP | 10 s | `with_http_client`, on the `Endpoint` |
+//// | start of a stdio child | 10 s | `with_connect_timeout`, on the `Command` |
+//// | HTTP listen stream lifetime | 1 h | `with_listen_timeout`, on the `Endpoint`, per call `with_deadline` |
 //// | response size | 1 MiB | `with_max_response_bytes` |
-//// | HTTP request size | 1 MiB, then `InvalidArguments` | HTTP Gun's `with_max_request_body_bytes`, through `with_http_client` |
+//// | HTTP request size | 1 MiB, then `InvalidArguments` | HTTP Gun's `with_max_request_body_bytes`, on a `Lent` client |
 //// | listings | 256 pages, 10,000 items | `with_listing_limits` |
 //// | stdio pending calls | 64, then `TooManyPendingCalls` | `with_max_pending_calls`, on the `Command` |
 //// | time for a stdio child to finish after `close` | 10 s | `with_exit_grace`, on the `Command` |
 //// | input methods advertised | none | `with_input_methods` |
-//// | headers over plain HTTP to a non-loopback host | refused | `allow_plaintext_headers` |
+//// | headers over plain HTTP to a non-loopback host | refused | `allow_plaintext_headers`, on the `Endpoint` |
 //// | retries | none: decide with `evidence` | |
 
 import gleam/bit_array
@@ -127,9 +133,43 @@ const protocol_version = "2026-07-28"
 // --- configuration -----------------------------------------------------------
 
 type Target {
-  HttpTarget(secure: Bool, host: String, port: Int, path: String)
+  HttpTarget(endpoint: Endpoint)
   StdioTarget(command: Command)
   InProcessTarget(open: fn(Int) -> Result(Peer, Nil))
+}
+
+/// An MCP server on HTTP, with the settings that only an HTTP client has. Build
+/// it with `endpoint`, and turn it into a `Config` with `http`.
+pub opaque type Endpoint {
+  Endpoint(
+    secure: Bool,
+    host: String,
+    port: Int,
+    path: String,
+    headers: Option(fn() -> List(#(String, String))),
+    plaintext_headers: Bool,
+    listen_timeout: Duration,
+    http_client: HttpClient,
+  )
+}
+
+/// Whose HTTP client sends the requests, set with `with_http_client`.
+pub type HttpClient {
+  /// Relay starts a client for this connection and ends it with `close`.
+  /// `connect_timeout` bounds connecting. `ca_cert_file` names a PEM file whose
+  /// CA certificates are trusted for HTTPS instead of the system's; `connect`
+  /// refuses it for an `http://` URL with `InvalidConfig(CaCertFile)`.
+  Own(connect_timeout: Duration, ca_cert_file: Option(String))
+  /// Relay sends through this client, sharing its pool, trust, connect timeout,
+  /// destination policy, cassettes and telemetry. Relay narrows each request to
+  /// the URL's host and never stops the client. A deadline, a cancellation
+  /// token and a body limit on this client apply too.
+  ///
+  /// Such a body limit (`http_gun.with_body_limit`) counts every byte of a
+  /// response, so it also ends a `listen` stream once the stream has carried
+  /// that many bytes, with `ResponseTooLarge`. Set `with_max_response_bytes`
+  /// instead: for a `listen` stream it limits each event.
+  Lent(client: http_gun.Client)
 }
 
 /// A program to launch as a stdio child, with the settings that only such a
@@ -138,6 +178,7 @@ pub opaque type Command {
   Command(
     program: fn() -> #(String, List(String)),
     environment: fn() -> List(#(String, String)),
+    connect_timeout: Duration,
     exit_grace: Duration,
     max_pending_calls: Int,
   )
@@ -149,16 +190,10 @@ pub opaque type Config {
   Config(
     target: Target,
     timeout: Duration,
-    connect_timeout: Duration,
-    listen_timeout: Duration,
     max_response_bytes: Int,
     input_methods: List(tool.InputMethod),
     max_listing_pages: Int,
     max_listing_items: Int,
-    headers: Option(fn() -> List(#(String, String))),
-    plaintext_headers: Bool,
-    ca_cert_file: Option(String),
-    http_client: Option(http_gun.Client),
     label: Option(String),
   )
 }
@@ -167,16 +202,10 @@ fn defaults(target: Target) -> Config {
   Config(
     target: target,
     timeout: duration.seconds(30),
-    connect_timeout: duration.seconds(10),
-    listen_timeout: duration.hours(1),
     max_response_bytes: 1_048_576,
     input_methods: [],
     max_listing_pages: 256,
     max_listing_items: 10_000,
-    headers: None,
-    plaintext_headers: False,
-    ca_cert_file: None,
-    http_client: None,
     label: None,
   )
 }
@@ -190,14 +219,25 @@ fn path_without_controls(path: String) -> Bool
 /// A Streamable HTTP server at an absolute `http` or `https` URL, such as
 /// `"https://mcp.example.com/mcp"`. A URL with userinfo, a query or a
 /// fragment fails with `InvalidConfig(Url)`; a missing path becomes `/`.
-pub fn http(url: String) -> Result(Config, Error) {
-  case parse_http_url(url) {
-    Ok(target) -> Ok(defaults(target))
-    Error(Nil) -> Error(config_error(Url))
-  }
+///
+/// ```gleam
+/// use endpoint <- result.try(client.endpoint("https://mcp.example.com/mcp"))
+/// endpoint
+/// |> client.with_headers(fn() { [#("authorization", "Bearer " <> token())] })
+/// |> client.http
+/// |> client.with_timeout(duration.seconds(5))
+/// |> client.connect
+/// ```
+pub fn endpoint(url: String) -> Result(Endpoint, Error) {
+  parse_http_url(url) |> result.replace_error(config_error(Url))
 }
 
-fn parse_http_url(url: String) -> Result(Target, Nil) {
+/// A client of the server at this endpoint.
+pub fn http(endpoint: Endpoint) -> Config {
+  defaults(HttpTarget(endpoint))
+}
+
+fn parse_http_url(url: String) -> Result(Endpoint, Nil) {
   use parsed <- result.try(parse_uri(url))
   use scheme <- result.try(option.to_result(parsed.scheme, Nil))
   let secure = string.lowercase(scheme) == "https"
@@ -224,7 +264,17 @@ fn parse_http_url(url: String) -> Result(Target, Nil) {
     && port > 0
     && port < 65_536
   {
-    True -> Ok(HttpTarget(secure, unbracket(host), port, path))
+    True ->
+      Ok(Endpoint(
+        secure:,
+        host: unbracket(host),
+        port:,
+        path:,
+        headers: None,
+        plaintext_headers: False,
+        listen_timeout: duration.hours(1),
+        http_client: Own(duration.seconds(10), None),
+      ))
     False -> Error(Nil)
   }
 }
@@ -328,6 +378,7 @@ pub fn command(executable: String, arguments: List(String)) -> Command {
   Command(
     program: fn() { #(executable, arguments) },
     environment: fn() { [] },
+    connect_timeout: duration.seconds(10),
     exit_grace: duration.seconds(10),
     max_pending_calls: 64,
   )
@@ -345,6 +396,12 @@ pub fn with_environment(
 ) -> Command {
   let earlier = command.environment
   Command(..command, environment: fn() { list.append(earlier(), variables) })
+}
+
+/// How long starting the child may take, 10 seconds by default. `connect`
+/// refuses a time that is not positive with `InvalidConfig(ConnectTimeout)`.
+pub fn with_connect_timeout(command: Command, timeout: Duration) -> Command {
+  Command(..command, connect_timeout: timeout)
 }
 
 /// How long the child may run once its input has ended, which `close` does. After
@@ -419,13 +476,8 @@ pub fn with_timeout(config: Config, timeout: Duration) -> Config {
 /// ends with `TimedOut` when the time is up; reopen it with `listen`. A view's
 /// earlier `with_deadline` ends it with `DeadlinePassed` instead. Every HTTP
 /// request needs a finite bound, so a stream cannot stay open forever.
-pub fn with_listen_timeout(config: Config, timeout: Duration) -> Config {
-  Config(..config, listen_timeout: timeout)
-}
-
-/// How long connecting, or starting the stdio child, may take.
-pub fn with_connect_timeout(config: Config, timeout: Duration) -> Config {
-  Config(..config, connect_timeout: timeout)
+pub fn with_listen_timeout(endpoint: Endpoint, timeout: Duration) -> Endpoint {
+  Endpoint(..endpoint, listen_timeout: timeout)
 }
 
 /// The largest response, or listen event, the client reads. Over HTTP, an
@@ -452,7 +504,7 @@ pub fn with_listing_limits(config: Config, pages: Int, items: Int) -> Config {
 
 /// Adds headers to every HTTP request, computed per request so a
 /// refreshing token source plugs in:
-/// `with_headers(config, fn() { [#("authorization", "Bearer " <> token())] })`.
+/// `with_headers(endpoint, fn() { [#("authorization", "Bearer " <> token())] })`.
 /// The callback runs in a temporary request-owned process within the request
 /// budget. It returns header data; do not return or retain resources whose
 /// lifetime depends on that temporary process. Cancellation and caller exit
@@ -463,34 +515,32 @@ pub fn with_listing_limits(config: Config, pages: Int, items: Int) -> Config {
 /// Header names must be lowercase. Over plain `http://`, a client with
 /// headers reaches only loopback addresses unless `allow_plaintext_headers`.
 pub fn with_headers(
-  config: Config,
+  endpoint: Endpoint,
   headers: fn() -> List(#(String, String)),
-) -> Config {
-  Config(..config, headers: Some(headers))
+) -> Endpoint {
+  Endpoint(..endpoint, headers: Some(headers))
 }
 
 /// Lets a client with headers send them over plain `http://` to a
 /// non-loopback host, where anyone on the path can read them.
-pub fn allow_plaintext_headers(config: Config) -> Config {
-  Config(..config, plaintext_headers: True)
+pub fn allow_plaintext_headers(endpoint: Endpoint) -> Endpoint {
+  Endpoint(..endpoint, plaintext_headers: True)
 }
 
-/// Trusts the CA certificates in this PEM file instead of the system's, for
-/// HTTPS.
-pub fn with_ca_cert_file(config: Config, path: String) -> Config {
-  Config(..config, ca_cert_file: Some(path))
-}
-
-/// Sends through this HTTP Gun client instead of starting one, sharing its
-/// pool, destination policy, cassettes and telemetry. Relay narrows each
-/// request to the URL's host and never stops the client.
+/// Chooses the HTTP client that sends the requests. The default is Relay's
+/// own, with a connect timeout of 10 seconds and the CA certificates of the
+/// system. A later call replaces the choice.
 ///
-/// A body limit on this client (`http_gun.with_body_limit`) counts every byte
-/// of a response, so it also ends a `listen` stream once the stream has carried
-/// that many bytes, with `ResponseTooLarge`. Set `with_max_response_bytes`
-/// instead: for a `listen` stream it limits each event.
-pub fn with_http_client(config: Config, client: http_gun.Client) -> Config {
-  Config(..config, http_client: Some(client))
+/// ```gleam
+/// endpoint |> client.with_http_client(client.Lent(gun))
+/// endpoint
+/// |> client.with_http_client(client.Own(
+///   connect_timeout: duration.seconds(3),
+///   ca_cert_file: Some("ca.pem"),
+/// ))
+/// ```
+pub fn with_http_client(endpoint: Endpoint, client: HttpClient) -> Endpoint {
+  Endpoint(..endpoint, http_client: client)
 }
 
 /// The `client` label in Relay's client telemetry, and the HTTP Gun label of
@@ -561,8 +611,8 @@ pub type Reason {
   TimedOut(evidence: Evidence)
   /// The view's own deadline (`with_deadline`) has passed. When that deadline
   /// and a time limit fall on the same moment, this is the reason. Relay cannot
-  /// read a deadline set on an HTTP Gun client, so with `with_http_client` such
-  /// a deadline is reported as `TimedOut`.
+  /// read a deadline set on an HTTP Gun client, so such a deadline on a `Lent`
+  /// client is reported as `TimedOut`.
   DeadlinePassed(evidence: Evidence)
   /// The view's token (`with_cancellation`) was cancelled, or the stream was
   /// closed.
@@ -572,8 +622,8 @@ pub type Reason {
   /// The client was closed, by `close` or because what it needs is gone for
   /// good: its stdio child, its in-process runtime, the connection pool that
   /// Relay started, or the process that connected it (see `connect`). Unless you
-  /// closed it yourself, `connect` again. An HTTP Gun client given with
-  /// `with_http_client` can come back under its supervisor, so its end is
+  /// closed it yourself, `connect` again. A `Lent` HTTP Gun client can come back
+  /// under its supervisor, so its end is
   /// `ConnectionClosed`.
   ClientClosed(evidence: Evidence)
   ResponseTooLarge(limit: Int)
@@ -712,7 +762,7 @@ pub fn evidence(error: Error) -> Evidence {
 /// asks this stops there. It does not wait or count: the pause and the number
 /// of attempts are yours.
 ///
-/// Two ends of an HTTP Gun client given with `with_http_client` stay retryable,
+/// Two ends of a `Lent` HTTP Gun client stay retryable,
 /// because Relay cannot tell them from passing ones: a deadline set on that
 /// client, and its stop.
 pub fn is_retryable(error: Error, idempotent idempotent: Bool) -> Bool {
@@ -854,7 +904,7 @@ type Budget {
     /// The reason when the time is up: it names the limit that comes first.
     expired: fn(Evidence) -> Reason,
     deadline: Option(Deadline),
-    cancellation: Option(Token),
+    tokens: List(Token),
     correlation: Correlation,
     max_bytes: Int,
   )
@@ -892,7 +942,7 @@ pub opaque type Client {
     peer: Peer,
     config: Config,
     deadline: Option(Deadline),
-    cancellation: Option(Token),
+    tokens: List(Token),
     correlation: Option(Correlation),
     idempotency_key: Option(String),
   )
@@ -926,30 +976,41 @@ fn validate(config: Config) -> Result(Config, Error) {
     _ if config.max_listing_pages <= 0 || config.max_listing_items <= 0 ->
       Error(config_error(ListingLimits))
     _ ->
-      case
-        ms(config.timeout) > 0,
-        ms(config.connect_timeout) > 0,
-        ms(config.listen_timeout) > 0
-      {
-        False, _, _ -> Error(config_error(RequestTimeout))
-        _, False, _ -> Error(config_error(ConnectTimeout))
-        _, _, False -> Error(config_error(ListenTimeout))
-        True, True, True ->
-          case config.ca_cert_file, config.target {
-            Some(""), _ -> Error(config_error(CaCertFile))
-            Some(_), HttpTarget(secure: False, ..) ->
-              Error(config_error(CaCertFile))
-            Some(_), StdioTarget(_) | Some(_), InProcessTarget(_) ->
-              Error(config_error(CaCertFile))
-            None, StdioTarget(command) ->
-              validate_command(command) |> result.replace(config)
-            _, _ -> Ok(config)
-          }
+      case ms(config.timeout) > 0, config.target {
+        False, _ -> Error(config_error(RequestTimeout))
+        True, HttpTarget(endpoint) ->
+          validate_endpoint(endpoint) |> result.replace(config)
+        True, StdioTarget(command) ->
+          validate_command(command) |> result.replace(config)
+        True, InProcessTarget(_) -> Ok(config)
       }
   }
 }
 
+fn validate_endpoint(endpoint: Endpoint) -> Result(Nil, Error) {
+  use Nil <- result.try(case endpoint.http_client {
+    Lent(_) -> Ok(Nil)
+    Own(connect_timeout, ca_cert_file) -> {
+      use Nil <- result.try(positive(connect_timeout, ConnectTimeout))
+      case ca_cert_file {
+        Some("") -> Error(config_error(CaCertFile))
+        Some(_) if !endpoint.secure -> Error(config_error(CaCertFile))
+        _ -> Ok(Nil)
+      }
+    }
+  })
+  positive(endpoint.listen_timeout, ListenTimeout)
+}
+
+fn positive(time: Duration, field: ConfigField) -> Result(Nil, Error) {
+  case ms(time) > 0 {
+    True -> Ok(Nil)
+    False -> Error(config_error(field))
+  }
+}
+
 fn validate_command(command: Command) -> Result(Nil, Error) {
+  use Nil <- result.try(positive(command.connect_timeout, ConnectTimeout))
   // A negative duration of less than a second has -1 here. `duration.compare`
   // ignores the sign.
   let #(grace_seconds, _) =
@@ -977,13 +1038,12 @@ fn valid_environment(variables: List(#(String, String))) -> Bool {
 /// stdio child or the in-process runtime. The connection is linked to the
 /// calling process: when that process crashes or is killed, the client is
 /// closed. When that process returns, an HTTP client is closed too, and a stdio
-/// or in-process client goes on until `close`. A client on a caller's HTTP Gun
-/// client (`with_http_client`) is not linked.
+/// or in-process client goes on until `close`. A client on a `Lent` HTTP
+/// Gun client is not linked.
 pub fn connect(config: Config) -> Result(Client, Error) {
   use config <- result.try(validate(config))
   use peer <- result.try(case config.target {
-    HttpTarget(secure, host, port, path) ->
-      http_peer(config, secure, host, port, path)
+    HttpTarget(endpoint) -> http_peer(config, endpoint)
     StdioTarget(command) -> stdio_peer(config, command)
     InProcessTarget(open) ->
       open(config.max_response_bytes)
@@ -991,11 +1051,12 @@ pub fn connect(config: Config) -> Result(Client, Error) {
   })
   // A caller's HTTP Gun view may carry a correlation; Relay's telemetry
   // copies it unless a Relay view sets its own.
-  let correlation = case config.http_client {
-    Some(gun) -> http_gun.correlation(gun)
-    None -> None
+  let correlation = case config.target {
+    HttpTarget(Endpoint(http_client: Lent(gun), ..)) ->
+      http_gun.correlation(gun)
+    _ -> None
   }
-  Ok(Client(peer, config, None, None, correlation, None))
+  Ok(Client(peer, config, None, [], correlation, None))
 }
 
 /// Closes the connection and every request and stream on it, without
@@ -1013,7 +1074,7 @@ pub fn connect(config: Config) -> Result(Client, Error) {
 /// - In process its handler is cancelled and keeps the runtime's cancellation
 ///   grace.
 ///
-/// A caller's HTTP Gun client (`with_http_client`) is not stopped, and `close`
+/// A `Lent` HTTP Gun client is not stopped, and `close`
 /// ends nothing on it: calls in flight run until they end, and later calls are
 /// still sent. End them with `with_cancellation`.
 pub fn close(client: Client) -> Nil {
@@ -1023,16 +1084,26 @@ pub fn close(client: Client) -> Nil {
 /// A view whose operations all end by `deadline`, a budget shared across
 /// calls; the client's timeout still applies when it is shorter. Once the
 /// deadline has passed, every call through the view fails with
-/// `DeadlinePassed`.
+/// `DeadlinePassed`. Of several deadlines on one view the earliest applies, so
+/// a library that adds its own never extends the application's.
 pub fn with_deadline(client: Client, deadline: Deadline) -> Client {
-  Client(..client, deadline: Some(deadline))
+  let earliest = case client.deadline {
+    Some(current) ->
+      case ms(deadline.remaining(current)) <= ms(deadline.remaining(deadline)) {
+        True -> current
+        False -> deadline
+      }
+    None -> deadline
+  }
+  Client(..client, deadline: Some(earliest))
 }
 
 /// A view whose operations end when `token` is cancelled. A cancelled HTTP
 /// call closes its connection, which cancels it on the server; a stdio call
-/// sends `notifications/cancelled`.
+/// sends `notifications/cancelled`. The view keeps the tokens it already has,
+/// and any of them ends its operations.
 pub fn with_cancellation(client: Client, token: Token) -> Client {
-  Client(..client, cancellation: Some(token))
+  Client(..client, tokens: [token, ..client.tokens])
 }
 
 /// A view whose operations carry this correlation in Relay's and HTTP
@@ -1100,7 +1171,7 @@ fn budget(client: Client, call: Correlation) -> Budget {
     opening_deadline: monotonic_ms() + remaining,
     expired: expired,
     deadline: client.deadline,
-    cancellation: client.cancellation,
+    tokens: client.tokens,
     correlation: call,
     max_bytes: client.config.max_response_bytes,
   )
@@ -1125,18 +1196,13 @@ fn remaining_ms(budget: Budget) -> Int {
 
 // --- HTTP --------------------------------------------------------------------
 
-fn http_peer(
-  config: Config,
-  secure: Bool,
-  host: String,
-  port: Int,
-  path: String,
-) -> Result(Peer, Error) {
+fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
+  let Endpoint(secure:, host:, port:, path:, listen_timeout:, ..) = endpoint
   let entry = case string.contains(host, ":") {
     True -> "[" <> host <> "]:" <> int.to_string(port)
     False -> host <> ":" <> int.to_string(port)
   }
-  let plaintext = case config.headers, config.plaintext_headers, secure {
+  let plaintext = case endpoint.headers, endpoint.plaintext_headers, secure {
     Some(_), False, False -> destination.PlaintextToLoopbackOnly
     _, _, _ -> destination.AllowPlaintext
   }
@@ -1146,18 +1212,18 @@ fn http_peer(
     |> destination.allow_private
     |> destination.only_hosts([entry])
     |> destination.with_plaintext(plaintext)
-  use #(gun, lifetime) <- result.try(case config.http_client {
-    Some(gun) -> Ok(#(http_gun.with_destination(gun, policy), None))
-    None -> {
+  use #(gun, lifetime) <- result.try(case endpoint.http_client {
+    Lent(gun) -> Ok(#(http_gun.with_destination(gun, policy), None))
+    Own(connect_timeout, ca_cert_file) -> {
       let settings =
         gun_config.default()
         |> gun_config.with_destination(policy)
-        |> gun_config.with_connect_timeout(config.connect_timeout)
+        |> gun_config.with_connect_timeout(connect_timeout)
         // `close` cancels in-flight calls instead of draining them: stopping
         // closes each open response's connection at once, which is how MCP
         // cancels a request over Streamable HTTP.
         |> gun_config.with_shutdown_timeout(duration.milliseconds(0))
-      let settings = case config.ca_cert_file {
+      let settings = case ca_cert_file {
         Some(path) -> gun_config.with_trust(settings, gun_config.CustomCa(path))
         None -> settings
       }
@@ -1178,11 +1244,11 @@ fn http_peer(
     False -> http.Http
   }
   let acquire = fn(budget: Budget) {
-    let headers = option.unwrap(config.headers, fn() { [] })
+    let headers = option.unwrap(endpoint.headers, fn() { [] })
     http_owner.acquire(
       headers,
       budget.opening_deadline,
-      budget.cancellation,
+      budget.tokens,
       lifetime,
     )
     |> result.map_error(fn(failure) {
@@ -1230,11 +1296,8 @@ fn http_peer(
       Some(deadline) -> http_gun.with_deadline(view, deadline)
       None -> view
     }
-    let view = case budget.cancellation {
-      Some(token) -> http_gun.with_cancellation(view, token)
-      None -> view
-    }
-    http_gun.with_correlation(view, budget.correlation)
+    list.fold(budget.tokens, view, http_gun.with_cancellation)
+    |> http_gun.with_correlation(budget.correlation)
   }
   Ok(Peer(
     send: fn(out, budget) {
@@ -1244,7 +1307,7 @@ fn http_peer(
       let client =
         view(budget, duration.milliseconds(remaining_ms(budget)))
         |> http_gun.with_body_limit(budget.max_bytes)
-        |> http_gun.with_additional_cancellation(http_owner.token(owner))
+        |> http_gun.with_cancellation(http_owner.token(owner))
       let outcome =
         http_gun.with_response(
           client,
@@ -1271,10 +1334,10 @@ fn http_peer(
     listen: fn(out, budget) {
       use #(headers, owner) <- result.try(acquire(budget))
       let client =
-        view(budget, config.listen_timeout)
-        |> http_gun.with_additional_cancellation(http_owner.token(owner))
+        view(budget, listen_timeout)
+        |> http_gun.with_cancellation(http_owner.token(owner))
       // HTTP Gun knows only the limits of the whole stream.
-      let #(_, expired) = first_limit(config.listen_timeout, budget.deadline)
+      let #(_, expired) = first_limit(listen_timeout, budget.deadline)
       let whole = Budget(..budget, expired: expired)
       case
         http_gun.open(client, build(out, "text/event-stream", budget, headers))
@@ -1696,7 +1759,7 @@ fn stdio_peer(config: Config, command: Command) -> Result(Peer, Error) {
         exit_grace: whole_seconds(command.exit_grace),
       )
     },
-    timeout_ms: ms(config.connect_timeout),
+    timeout_ms: ms(command.connect_timeout),
     max_frame_bytes: config.max_response_bytes,
     max_pending: command.max_pending_calls,
     // Observers are application code, so they must not run in the owner.
@@ -1722,7 +1785,7 @@ fn owned_peer(
         key(out),
         out.body,
         until: budget.opening_deadline,
-        cancellation: budget.cancellation,
+        tokens: budget.tokens,
       )
       |> result.map(fn(frame) { Incoming(200, frame, None) })
       |> result.map_error(exchange_failure(_, budget))
@@ -1737,7 +1800,7 @@ fn owned_peer(
         lifetime: option.map(budget.deadline, fn(at) {
           monotonic_ms() + ms(deadline.remaining(at))
         }),
-        cancellation: budget.cancellation,
+        tokens: budget.tokens,
       )
       |> result.map(fn(first) {
         #(
@@ -1764,7 +1827,7 @@ fn exchange_stream(
         owner,
         key,
         until: monotonic_ms() + wait_ms,
-        cancellation: budget.cancellation,
+        tokens: budget.tokens,
       )
       |> result.map_error(exchange_failure(_, budget))
     },

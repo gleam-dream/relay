@@ -134,8 +134,8 @@ type Request(key) {
     key: key,
     kind: Kind,
     frame: BitArray,
-    /// Nothing is sent once it is cancelled.
-    cancellation: Option(Token),
+    /// Nothing is sent once one of them is cancelled.
+    tokens: List(Token),
   )
 }
 
@@ -235,10 +235,10 @@ pub fn call(
   key: key,
   frame: BitArray,
   until deadline: Int,
-  cancellation cancellation: Option(Token),
+  tokens tokens: List(Token),
 ) -> Result(BitArray, Failure) {
-  let request = Request(key, Call, frame, cancellation)
-  ask(owner, key, cancellation, Begin(request, deadline, _))
+  let request = Request(key, Call, frame, tokens)
+  ask(owner, key, tokens, Begin(request, deadline, _))
 }
 
 /// Opens a stream and waits until `deadline` for the first frame about it: its
@@ -250,21 +250,21 @@ pub fn listen(
   frame: BitArray,
   until deadline: Int,
   lifetime lifetime: Option(Int),
-  cancellation cancellation: Option(Token),
+  tokens tokens: List(Token),
 ) -> Result(BitArray, Failure) {
-  let request = Request(key, Listen(lifetime), frame, cancellation)
-  ask(owner, key, cancellation, Begin(request, deadline, _))
+  let request = Request(key, Listen(lifetime), frame, tokens)
+  ask(owner, key, tokens, Begin(request, deadline, _))
 }
 
 /// The next notification of a stream, or `None` when none arrived by the
-/// deadline. `cancellation` ends the wait and the stream.
+/// deadline. A cancelled token ends the wait and the stream.
 pub fn next(
   owner: Owner(key, input),
   key: key,
   until deadline: Int,
-  cancellation cancellation: Option(Token),
+  tokens tokens: List(Token),
 ) -> Result(Option(BitArray), Failure) {
-  case ask(owner, key, cancellation, Read(key, deadline, _)) {
+  case ask(owner, key, tokens, Read(key, deadline, _)) {
     // The owner is gone, and the stream with it.
     Error(Unsent(Closed)) | Error(Ended(Closed)) -> Error(StreamLost)
     outcome -> outcome
@@ -286,19 +286,19 @@ pub fn close(owner: Owner(key, input)) -> Nil {
   Nil
 }
 
-// Asks one question and waits for its one answer. A caller whose token is
-// cancelled gives the exchange up and still takes the answer: it may be the
+// Asks one question and waits for its one answer. A caller with a cancelled
+// token gives the exchange up and still takes the answer: it may be the
 // result that was already there, or say that nothing was sent. Any other end
 // is the caller's own.
 fn ask(
   owner: Owner(key, input),
   key: key,
-  cancellation: Option(Token),
+  tokens: List(Token),
   question: fn(Reply(answer)) -> Command(key, input),
 ) -> Result(answer, Failure) {
   let reply = process.new_subject()
-  let wait = fn(cancellation, command) {
-    let limit = wait.Limit(None, cancellation)
+  let wait = fn(tokens, command) {
+    let limit = wait.Limit(None, tokens)
     let sending = fn() { process.send(owner.commands, command) }
     case wait.for(reply, from: owner.pid, limit: limit, sending: sending) {
       Ok(answer) -> Ok(answer)
@@ -307,10 +307,10 @@ fn ask(
       Error(wait.Stopped) | Error(wait.Expired) -> Ok(Error(Ended(Closed)))
     }
   }
-  case wait(cancellation, question(reply)) {
+  case wait(tokens, question(reply)) {
     Ok(answer) -> answer
     Error(Nil) ->
-      case wait(None, GiveUp(key)) {
+      case wait([], GiveUp(key)) {
         Ok(Ok(answer)) -> Ok(answer)
         Ok(Error(Unsent(cause))) -> Error(Unsent(cause))
         Ok(Error(_)) | Error(Nil) -> Error(Ended(GivenUp))
@@ -427,9 +427,7 @@ fn is_writing(connection: Connection(key, input)) -> Bool {
 
 fn send(state: State(key, input), waiting: Waiting(key)) -> State(key, input) {
   let Waiting(request, asker, caller) = waiting
-  let cancelled =
-    option.map(request.cancellation, cancellation.is_cancelled)
-    |> option.unwrap(False)
+  let cancelled = list.any(request.tokens, cancellation.is_cancelled)
   let late = monotonic_ms() >= asker.deadline
   case state.connection {
     Up(link:, ..) if !cancelled && !late -> {
