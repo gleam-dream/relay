@@ -83,6 +83,14 @@ let brief = client.with_deadline(peer, soon)
 let long = client.with_deadline(peer, late)
 ```
 
+## A deadline on a lent client is `DeadlinePassed`
+
+**What changed.** When a deadline that you set with `http_gun.with_deadline` on a `Lent` client ends a call or a stream, the reason is `DeadlinePassed`. It was `TimedOut`. `is_retryable` is `False` for it, and `client.kind` stays `Timeout`.
+
+**Why.** Once the deadline has passed, every later call through the same client fails. `TimedOut` means a limit that a new call gets again.
+
+**What to do.** A loop that asks `is_retryable` needs no change, and now stops. If you match `TimedOut` to recognise your own deadline, match `DeadlinePassed`.
+
 ## A stdio child is described by a command
 
 **What changed.** `client.stdio` takes one `client.Command` instead of an executable and its arguments. Build the command with `client.command(executable, arguments)`. `client.with_environment`, `client.with_max_pending_calls` and `client.with_connect_timeout` now take and return a `Command`, not a `Config`. So does the new `client.with_exit_grace`.
