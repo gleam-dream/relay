@@ -91,6 +91,14 @@ let long = client.with_deadline(peer, late)
 
 **What to do.** A loop that asks `is_retryable` needs no change, and now stops. If you match `TimedOut` to recognise your own deadline, match `DeadlinePassed`.
 
+## A server error leaves the call in doubt
+
+**What changed.** `client.evidence` is `MaybeSent` for an `HttpStatus` of 500 or more that carries no JSON-RPC answer, and `client.is_retryable(error, idempotent: True)` is `True` for it. The evidence was `Completed`, and `is_retryable` was `False`. The statuses 501, 503 and 505 do not change, and neither do those below 500.
+
+**Why.** A gateway answers 504 when it stops waiting for the server, which may still run the tool. `Completed` said that the exchange had ended, so a program could record a call as failed that had taken effect.
+
+**What to do.** The compiler does not show this change. A program that reconciles `MaybeSent` calls now also gets these. A loop on `is_retryable` with `idempotent: True` now tries them again, so it needs a limit of attempts, as for a timeout.
+
 ## A stdio child is described by a command
 
 **What changed.** `client.stdio` takes one `client.Command` instead of an executable and its arguments. Build the command with `client.command(executable, arguments)`. `client.with_environment`, `client.with_max_pending_calls` and `client.with_connect_timeout` now take and return a `Command`, not a `Config`. So does the new `client.with_exit_grace`.

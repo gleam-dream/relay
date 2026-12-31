@@ -579,7 +579,7 @@ pub type Evidence {
   NotSent
   /// The request may have reached the server, which may have acted on it.
   MaybeSent
-  /// The server received the request and answered it.
+  /// The server received the request and answered it, or refused it.
   Completed
 }
 
@@ -738,6 +738,10 @@ pub fn kind(error: Error) -> Kind {
 /// Whether the server may have received the request. `NotSent` says that sending
 /// again cannot duplicate an effect, not that it can succeed: ask
 /// `is_retryable`.
+///
+/// An HTTP server error without a JSON-RPC answer, such as a gateway's 502 or
+/// 504, is `MaybeSent`: the server may have done the work. 501, 503 and 505
+/// refuse the request and are `Completed`, as every status below 500 is.
 pub fn evidence(error: Error) -> Evidence {
   case error.reason {
     InvalidConfig(_)
@@ -752,18 +756,31 @@ pub fn evidence(error: Error) -> Evidence {
     | ConnectionClosed(evidence)
     | ClientClosed(evidence) -> evidence
     ResponseTooLarge(_) | MalformedResponse(_) -> MaybeSent
-    HttpStatus(..)
-    | RpcError(..)
+    HttpStatus(status, _) -> status_evidence(status)
+    RpcError(..)
     | UnsupportedVersion(_)
     | UnsupportedInputRequest(_)
     | ListingLimitExceeded(_) -> Completed
   }
 }
 
+/// What an HTTP status says when no JSON-RPC answer came with it. A server
+/// error says that the exchange went wrong, not when: a gateway answers 504
+/// while the server still works. The three named statuses, and every other
+/// status, refuse the request itself.
+fn status_evidence(status: Int) -> Evidence {
+  case status {
+    501 | 503 | 505 -> Completed
+    _ if status >= 500 -> MaybeSent
+    _ -> Completed
+  }
+}
+
 /// Whether sending the same request again through the same client is safe and
 /// may succeed: for a failed connection, too many pending calls, and HTTP 429
 /// and 503; for a lost connection or a timeout when nothing was sent or the
-/// operation is idempotent. Never after `Cancelled`, `DeadlinePassed` or
+/// operation is idempotent; and for another HTTP server error whose `evidence`
+/// is `MaybeSent`, such as a gateway's 504, when the operation is idempotent. Never after `Cancelled`, `DeadlinePassed` or
 /// `ClientClosed`, because the client value itself has ended, nor after
 /// `Refused`, because the client's own side refuses the request, so a loop that
 /// asks this stops there. It does not wait or count: the pause and the number
@@ -783,7 +800,8 @@ pub fn is_retryable(error: Error, idempotent idempotent: Bool) -> Bool {
   case error.reason {
     TimedOut(evidence) | ConnectionClosed(evidence) -> unless_received(evidence)
     ConnectFailed | TooManyPendingCalls(_) -> True
-    HttpStatus(status, _) -> status == 429 || status == 503
+    HttpStatus(429, _) | HttpStatus(503, _) -> True
+    HttpStatus(status, _) -> unless_received(status_evidence(status))
     Cancelled(_)
     | DeadlinePassed(_)
     | ClientClosed(_)

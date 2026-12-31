@@ -57,6 +57,13 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   [migration guide](docs/MIGRATION.md#a-deadline-on-a-lent-client-is-deadlinepassed)
   shows what to change.
 
+- **An HTTP server error without a JSON-RPC answer, such as a gateway's 502 or
+  504, is `MaybeSent`, and an idempotent call is retryable after it.** It was
+  `Completed` and never retryable, although the server may have run the tool.
+  501, 503 and 505 stay `Completed`. The compiler does not show this change. See
+  the [migration guide](docs/MIGRATION.md#a-server-error-leaves-the-call-in-doubt)
+  and [ADR 0025](docs/adr/0025-leave-a-call-in-doubt-after-a-server-error.md).
+
 ### Added
 
 - `client.with_exit_grace(command, duration)` sets how long a stdio child may take

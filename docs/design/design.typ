@@ -462,8 +462,8 @@
       [Client close], [Owned peer cancels in-flight calls; injected HTTP Gun remains running and calls may finish], [Use per-call cancellation to stop work on the shared HTTP client.],
       [ToolResult], [Succeeded(output,content), ToolFailed(content,structured), InputRequired(requests,state,continuation)], [Continue interaction or choose lossy output projection.],
       [NotSent], [Configuration, pre-send refusal, invalid input, overload; no request sent], [Sending again duplicates nothing; ask is_retryable whether it can succeed.],
-      [MaybeSent], [Lost/oversized/malformed response or in-flight timeout, passed deadline, cancellation or client close], [Mutating work may have happened; use principal+key receipts or reconciliation.],
-      [Completed], [HTTP status / RPC answer / tool result / input request observed], [Completion is exchange evidence; tool failure can follow effects.],
+      [MaybeSent], [Lost/oversized/malformed response, HTTP server error without a JSON-RPC answer, or in-flight timeout, passed deadline, cancellation or client close], [Mutating work may have happened; use principal+key receipts or reconciliation.],
+      [Completed], [Refusing HTTP status / RPC answer / tool result / input request observed], [Completion is exchange evidence; tool failure can follow effects.],
       [Output projection], [require retains transport error and classifies refusal/needs-input; require_discovered uses actual presence], [InputRequired projection discards the continuation deliberately; text projection discards nontext media.],
     ))
     #md-table(3, (
@@ -474,7 +474,7 @@
       [DeadlinePassed / Cancelled / ClientClosed], [Timeout / Cancellation / Unreachable], [Explicit Evidence argument. The view's deadline or token, or the closed client, ended the client value; no later call through it can succeed.],
       [TooManyPendingCalls], [Overloaded], [NotSent; configured pending-call limit.],
       [ResponseTooLarge], [TooLarge], [MaybeSent; response byte limit.],
-      [HttpStatus], [Rejected], [Completed; status and optional WWW-Authenticate challenge.],
+      [HttpStatus], [Rejected], [MaybeSent for a server error, except 501, 503 and 505, which refuse the request; Completed for those and every other status. Status and optional WWW-Authenticate challenge. #adr(25)],
       [RpcError], [Protocol], [Completed; code, message and optional exact data.],
       [MalformedResponse], [Protocol], [MaybeSent; diagnostic detail for logs.],
       [UnsupportedVersion / UnsupportedInputRequest], [Protocol], [Completed; supported revisions / unsupported requested method.],
@@ -484,7 +484,7 @@
     #points(
       [list_raw preserves exact item values while retaining the same page/item bounds and repeated-cursor protection. call_raw returns the exact result value through the same request validation, evidence and controls; tools/call, prompts/get and resources/read require a routing name, while other methods reject one. Raw access does not bypass revision or transport admission.],
       [Error Kind remains closed: Configuration, Unreachable, Timeout, Cancellation, Overloaded, Rejected, Protocol, InvalidInput, TooLarge. Detailed Reason includes status and WWW-Authenticate, RPC code/message/data, version, input and limit detail, and delivery evidence. Log describe_error with error_correlation; never branch on prose.],
-      [is_retryable is an advisory classification, not a retry loop or effect proof. It decides on the Reason, and names every one, so a new reason does not compile until its answer is chosen. Failed connections, overload and NotSent TimedOut/ConnectionClosed can be retried; MaybeSent TimedOut/ConnectionClosed requires application-approved idempotence; 429/503 retain explicit HTTP status. DeadlinePassed, Cancelled and ClientClosed are never retryable, whatever the evidence. Refused is not retryable, because the HTTP client's own policy does not change by itself; a program that expects a name to resolve to another address, or a certificate signer to answer later, decides that itself. Kind and Evidence classify a failure and do not answer this question. Read-only hints from untrusted peers do not supply that approval. See #adr(21).],
+      [is_retryable is an advisory classification, not a retry loop or effect proof. It decides on the Reason, and names every one, so a new reason does not compile until its answer is chosen. Failed connections, overload and NotSent TimedOut/ConnectionClosed can be retried; MaybeSent TimedOut/ConnectionClosed/HttpStatus requires application-approved idempotence; 429 and 503 can be retried, because they refuse the request for now. DeadlinePassed, Cancelled and ClientClosed are never retryable, whatever the evidence. Refused is not retryable, because the HTTP client's own policy does not change by itself; a program that expects a name to resolve to another address, or a certificate signer to answer later, decides that itself. Kind and Evidence classify a failure and do not answer this question. Read-only hints from untrusted peers do not supply that approval. See #adr(21).],
       [The reason names the limit that comes first when a call begins: the view's deadline gives DeadlinePassed, a configured timeout gives TimedOut, and a tie gives DeadlinePassed. An HTTP listen has two such choices, one for its opening and one for the stream. HTTP Gun names the limit that ended an HTTP request, so a deadline set on an injected client is DeadlinePassed too. The end of an injected client stays retryable: HTTP Gun reports a stopped client like one that its supervisor restarts, so it is ConnectionClosed.],
       [Silence ends no HTTP call: a tool may work without sending a byte until the time limits of the call end it, whoever owns the HTTP client. Silence does end an HTTP listen stream, after the idle timeout of the HTTP client, with a retryable TimedOut, because nothing else shows that its connection is lost. #adr(24)],
       [Input methods Elicitation, Sampling and Roots are configured explicitly; no responders are advertised by default. Handler requests are filtered to client capability; unsupported incoming methods fail instead of automatically executing local capabilities. A #term("term-continuation") retains its origin rather than retargeting subsequent answers.],
@@ -495,6 +495,11 @@
       #given[A client view has an empty, oversized or non-visible-ASCII idempotency key.]
       #when[It attempts a request.]
       #then[The result is InvalidArguments with NotSent evidence and the call's correlation.]
+    ]
+    #behavior(title: "A gateway error leaves the call in doubt", area: "Client controls", level: "interface")[
+      #given[A gateway between the client and the MCP server answers a tools/call with 504 and no JSON-RPC message.]
+      #when[The caller asks for the evidence and whether to send the call again.]
+      #then[The evidence is MaybeSent, and is_retryable is True only for an operation the application calls idempotent.]
     ]
     #behavior(title: "A client that has ended is not retryable", area: "Client controls", level: "interface")[
       #given[A view whose deadline has passed or whose token is cancelled, or a client that was closed or whose stdio child exited.]
