@@ -93,7 +93,7 @@ let long = client.with_deadline(peer, late)
 
 ## A server error leaves the call in doubt
 
-**What changed.** `client.evidence` is `MaybeSent` for an `HttpStatus` of 500 or more that carries no JSON-RPC answer, and `client.is_retryable(error, idempotent: True)` is `True` for it. The evidence was `Completed`, and `is_retryable` was `False`. The statuses 501, 503 and 505 do not change, and neither do those below 500.
+**What changed.** `client.evidence` is `MaybeSent` for an `HttpStatus` of 500 or more that carries no JSON-RPC error, and `client.is_retryable(error, idempotent: True)` is `True` for it. The evidence was `Completed`, and `is_retryable` was `False`. The statuses 501, 503 and 505 do not change, and neither do those below 500. An endpoint mounted with `http.handle` or `http.mist_handler` that stops or dies during a call answers 500; it answered 499 or 503, which say that the tool did not start.
 
 **Why.** A gateway answers 504 when it stops waiting for the server, which may still run the tool. `Completed` said that the exchange had ended, so a program could record a call as failed that had taken effect.
 

@@ -458,7 +458,9 @@ fn handle(state: State, message: Message) -> State {
         }
       }
     }
-    Cancel -> retire(answer(state, failure(499)))
+    // The endpoint stopped, or the client is gone and reads no answer. The
+    // worker has started, so the answer must not read as a refusal.
+    Cancel -> retire(answer(state, failure(500)))
     Established -> {
       case state.retiring {
         None -> State(..state, established: True)
@@ -496,7 +498,7 @@ fn handle(state: State, message: Message) -> State {
     }
     Down(process.ProcessDown(monitor: monitor, pid: pid, reason: reason)) -> {
       case monitor == state.endpoint, monitor == state.parent {
-        True, _ -> retire(answer(state, failure(503)))
+        True, _ -> retire(answer(state, failure(500)))
         _, True -> {
           case state.streaming, state.stream_owner, reason {
             True, None, process.Normal -> state
