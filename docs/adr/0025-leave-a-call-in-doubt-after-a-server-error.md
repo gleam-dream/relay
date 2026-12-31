@@ -13,8 +13,8 @@ Relay's own endpoint has the same case: it answers 504 when output ends without 
 - An HTTP status of 500 or more that carries no JSON-RPC answer is `MaybeSent`, and `is_retryable` follows the caller's promise of idempotence.
 - 501, 503 and 505 stay `Completed`. They refuse the request instead of reporting a failure of the work. 503 stays retryable, and 501 and 505 stay final.
 - A JSON-RPC error in the body decides whatever the status is. It is the MCP server's own answer, so it is `Completed`.
-- A JSON-RPC result with a server-error status contradicts itself. The client does not return the result, as before, and the call is in doubt.
-- Relay's endpoint answers 503 only to a request that it refuses before the tool starts. When it stops or dies during a call, it answers 500.
+- A JSON-RPC result with a server-error status contradicts itself. The client does not return the result, as before, and the status alone decides: the call is in doubt, except after 501, 503 and 505.
+- Relay's endpoint answers 503 only to a request that it refuses before the tool starts. When a mounted endpoint stops or dies during a call, it answers 500. Relay's own listener cuts the request off without an answer when it stops, which a client reports as a lost connection.
 - One private function gives the evidence of a status to both `evidence` and `is_retryable`, so that the two cannot disagree.
 
 ## Alternatives
