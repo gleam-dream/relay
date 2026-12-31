@@ -8,6 +8,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{None}
 import gleam/otp/static_supervisor
+import gleam/result
 import gleam/time/duration
 import http_gun
 import http_gun/cancellation
@@ -201,6 +202,69 @@ pub fn deadline_that_passes_during_a_call_or_a_stream_stops_the_loop_test() {
   let short = view()
   assert attempts(fn() { follow(short) }, True) == ended as transport.name
   client.close(peer)
+}
+
+/// An HTTP Gun client of the application's own.
+fn with_gun(settings: gun_config.Config, run: fn(http_gun.Client) -> a) -> a {
+  let assert Ok(gun) = http_gun.start(gun_config.allow_loopback(settings))
+  let outcome = run(gun)
+  http_gun.stop(gun)
+  outcome
+}
+
+/// Relay cannot read the deadline of a lent client, and HTTP Gun says when it
+/// ended the request.
+pub fn a_passed_deadline_of_a_lent_client_stops_the_loop_test() {
+  use endpoint <- with_endpoint
+  use gun <- with_gun(gun_config.default())
+  let borrowed = fn(ms) {
+    gun
+    |> http_gun.with_deadline(deadline.after(duration.milliseconds(ms)))
+    |> lent(endpoint, _)
+    |> connected
+  }
+  borrowed(0)
+  |> stops_at_once("before", client.DeadlinePassed(client.NotSent))
+  let during = [client.DeadlinePassed(client.MaybeSent)]
+  let short = borrowed(400)
+  assert attempts(fn() { client.call(short, slow(), 1500) }, True) == during
+  let short = borrowed(400)
+  assert attempts(fn() { follow(short) }, True) == during
+}
+
+/// A tool that works in silence is not a lost connection: only the time limits
+/// of the call end it, whoever owns the HTTP client.
+pub fn silence_does_not_end_a_call_test() {
+  use endpoint <- with_endpoint
+  use gun <- with_gun(
+    gun_config.default()
+    |> gun_config.with_idle_timeout(
+      gun_config.After(duration.milliseconds(200)),
+    ),
+  )
+  let peer = connected(lent(endpoint, gun))
+  assert client.call(peer, slow(), 700) |> result.is_ok
+  let brief =
+    lent(endpoint, gun)
+    |> client.with_timeout(duration.milliseconds(400))
+    |> connected
+  let assert Error(error) = client.call(brief, slow(), 700)
+  assert client.reason(error) == client.TimedOut(client.MaybeSent)
+}
+
+/// A stream is quiet for long by nature, so silence is the only sign of a
+/// connection that is gone. A new stream can be opened.
+pub fn silence_ends_a_listen_stream_test() {
+  use endpoint <- with_endpoint
+  use gun <- with_gun(
+    gun_config.default()
+    |> gun_config.with_idle_timeout(
+      gun_config.After(duration.milliseconds(200)),
+    ),
+  )
+  let peer = connected(lent(endpoint, gun))
+  assert attempts(fn() { follow(peer) }, True)
+    == list.repeat(client.TimedOut(client.MaybeSent), most)
 }
 
 pub fn listen_timeout_reopens_the_stream_test() {
@@ -713,7 +777,7 @@ pub fn a_lent_client_keeps_its_own_limits_test() {
     |> http_gun.with_deadline(deadline.after(duration.milliseconds(300)))
     |> through
   let assert Error(error) = client.call(brief, slow(), 1500)
-  assert client.reason(error) == client.TimedOut(client.MaybeSent)
+  assert client.reason(error) == client.DeadlinePassed(client.MaybeSent)
 
   let assert Ok(stream) =
     gun |> http_gun.with_cancellation(applications) |> through |> listen

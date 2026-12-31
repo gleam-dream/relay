@@ -163,7 +163,9 @@ pub type HttpClient {
   /// Relay sends through this client, sharing its pool, trust, connect timeout,
   /// destination policy, cassettes and telemetry. Relay narrows each request to
   /// the URL's host and never stops the client. A deadline, a cancellation
-  /// token and a body limit on this client apply too.
+  /// token and a body limit on this client apply too. Its request timeout does
+  /// not: Relay's own time limits replace it. Its idle timeout applies to a
+  /// `listen` stream only.
   ///
   /// Such a body limit (`http_gun.with_body_limit`) counts every byte of a
   /// response, so it also ends a `listen` stream once the stream has carried
@@ -467,7 +469,7 @@ pub fn in_process(server: Server(context), context: context) -> Config {
 /// How long one request may take, including dynamic headers. A view's
 /// `with_deadline` can shorten it. For subscriptions this bounds opening and
 /// acknowledgement; an established HTTP stream lasts until the listen
-/// timeout.
+/// timeout. A tool may work in silence for all of this time.
 pub fn with_timeout(config: Config, timeout: Duration) -> Config {
   Config(..config, timeout: timeout)
 }
@@ -476,6 +478,11 @@ pub fn with_timeout(config: Config, timeout: Duration) -> Config {
 /// ends with `TimedOut` when the time is up; reopen it with `listen`. A view's
 /// earlier `with_deadline` ends it with `DeadlinePassed` instead. Every HTTP
 /// request needs a finite bound, so a stream cannot stay open forever.
+///
+/// A stream on which nothing arrives for 30 seconds ends with `TimedOut` too,
+/// because silence is the only sign of a lost connection. A Relay server sends a
+/// keepalive every 15 seconds. For a server that stays silent longer, lend a
+/// client with a longer `http_gun/config.with_idle_timeout`.
 pub fn with_listen_timeout(endpoint: Endpoint, timeout: Duration) -> Endpoint {
   Endpoint(..endpoint, listen_timeout: timeout)
 }
@@ -607,12 +614,12 @@ pub type Reason {
   /// program decides whether to try.
   Refused
   /// A time limit of the configuration ended the call or the stream: the
-  /// request, connect or listen timeout. A new call gets a new limit.
+  /// request, connect or listen timeout, or the idle timeout of an HTTP `listen`
+  /// stream. A new call gets a new limit.
   TimedOut(evidence: Evidence)
-  /// The view's own deadline (`with_deadline`) has passed. When that deadline
-  /// and a time limit fall on the same moment, this is the reason. Relay cannot
-  /// read a deadline set on an HTTP Gun client, so such a deadline on a `Lent`
-  /// client is reported as `TimedOut`.
+  /// The view's own deadline (`with_deadline`) has passed, or the deadline of a
+  /// `Lent` HTTP Gun client. When a deadline and a time limit fall on the same
+  /// moment, this is the reason.
   DeadlinePassed(evidence: Evidence)
   /// The view's token (`with_cancellation`) was cancelled, or the stream was
   /// closed.
@@ -1297,9 +1304,12 @@ fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
     send: fn(out, budget) {
       use #(headers, owner) <- result.try(acquire(budget))
       // An ordinary call lasts no longer than its request budget; the
-      // listen timeout bounds only an established listen stream.
+      // listen timeout bounds only an established listen stream. Within that
+      // budget a tool may work in silence, so silence ends no call. It does end
+      // a stream, which has no other sign of a lost connection.
       let client =
         view(budget, duration.milliseconds(remaining_ms(budget)))
+        |> http_gun.with_idle_timeout(gun_config.Infinity)
         |> http_gun.with_body_limit(budget.max_bytes)
         |> http_gun.with_cancellation(http_owner.token(owner))
       let outcome =
@@ -1330,15 +1340,12 @@ fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
       let client =
         view(budget, listen_timeout)
         |> http_gun.with_cancellation(http_owner.token(owner))
-      // HTTP Gun knows only the limits of the whole stream.
-      let #(_, expired) = first_limit(listen_timeout, budget.deadlines)
-      let whole = Budget(..budget, expired: expired)
       case
         http_gun.open(client, build(out, "text/event-stream", budget, headers))
       {
         Error(failure) ->
           Error(owned_failure(
-            gun_failure(failure, whole),
+            gun_failure(failure, budget),
             http_owner.finish(owner),
             owned,
             budget,
@@ -1347,7 +1354,7 @@ fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
           case response.status {
             200 ->
               owned_stream(
-                sse_stream(response.body, whole),
+                sse_stream(response.body, budget),
                 owner,
                 owned,
                 budget,
@@ -1369,7 +1376,7 @@ fn http_peer(config: Config, endpoint: Endpoint) -> Result(Peer, Error) {
                   ))
                 Error(failure) ->
                   Error(owned_failure(
-                    gun_failure(failure, whole),
+                    gun_failure(failure, budget),
                     stopped,
                     owned,
                     budget,
@@ -1481,10 +1488,11 @@ fn gun_failure(failure: gun_error.Failure, budget: Budget) -> Error {
   let reason = case gun_error.kind(failure), gun_error.reason(failure) {
     // The HTTP Gun client stopped before the request or during it.
     _, gun_error.ClientClosed | _, gun_error.Closed -> ClientClosed(evidence)
-    _, gun_error.DeadlineExceeded -> budget.expired(evidence)
+    // A deadline of the view or of a lent client.
+    _, gun_error.DeadlineExceeded -> DeadlinePassed(evidence)
     gun_error.InvalidInput, _ -> InvalidConfig(Headers)
     gun_error.Refused, _ -> Refused
-    // HTTP Gun's own connect or idle timeout.
+    // The request or listen timeout, or HTTP Gun's connect or idle timeout.
     gun_error.TimedOut, _ -> TimedOut(evidence)
     // The caller's own HTTP Gun client can have a smaller limit than Relay's.
     _, gun_error.LimitExceeded(gun_error.ResponseBodyBytes, limit:, ..) ->

@@ -50,12 +50,28 @@ This file starts after Relay 0.5.1. For earlier versions, see the
   does not find code that relied on it: see the
   [migration guide](docs/MIGRATION.md#a-client-view-keeps-the-limits-it-already-has).
 
+- **A passed deadline on your own HTTP Gun client is `DeadlinePassed`, which is
+  never retryable.** It was `TimedOut`, and `is_retryable` could advise another
+  call, although every later call through that client fails too. A match on
+  `TimedOut` for this case still compiles and no longer finds it. The
+  [migration guide](docs/MIGRATION.md#a-deadline-on-a-lent-client-is-deadlinepassed)
+  shows what to change.
+
 ### Added
 
 - `client.with_exit_grace(command, duration)` sets how long a stdio child may take
   to finish once its input has ended. The default is 10 seconds. `connect` refuses
   a negative time with `InvalidConfig(ExitGrace)`, a new `client.ConfigField`. An
   exhaustive `case` over that type needs a branch for it.
+
+### Fixed
+
+- **An HTTP call may wait in silence for as long as `client.with_timeout`
+  allows.** The idle timeout of the HTTP client ended it after 30 seconds without
+  a byte, so a tool that worked for longer failed with `TimedOut(MaybeSent)`
+  under any longer timeout. The idle timeout of a client that you lend to Relay
+  no longer ends calls either. It still ends a quiet `listen` stream, which
+  `client.with_listen_timeout` now documents.
 
 ### Changed
 
