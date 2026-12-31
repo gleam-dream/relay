@@ -24,3 +24,7 @@ HTTP Gun also reported a deadline and a timeout with one reason. Relay therefore
 - A call to a server that is gone without a word now fails when the request timeout ends, not earlier.
 - The idle timeout of a lent client no longer ends ordinary calls.
 - Code that expected `TimedOut` for a deadline on its own HTTP Gun client gets `DeadlinePassed`, which is never retryable.
+
+## Verification
+
+`test/relay/ended_client_test.gleam` runs a silent call, a silent `listen` stream and a lent client with a passed deadline against a listener.

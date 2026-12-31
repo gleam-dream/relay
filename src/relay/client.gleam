@@ -769,9 +769,8 @@ pub fn evidence(error: Error) -> Evidence {
 /// asks this stops there. It does not wait or count: the pause and the number
 /// of attempts are yours.
 ///
-/// Two ends of a `Lent` HTTP Gun client stay retryable,
-/// because Relay cannot tell them from passing ones: a deadline set on that
-/// client, and its stop.
+/// The stop of a `Lent` HTTP Gun client stays retryable, because Relay cannot
+/// tell it from a restart by its supervisor.
 pub fn is_retryable(error: Error, idempotent idempotent: Bool) -> Bool {
   let unless_received = fn(evidence) {
     case evidence {
