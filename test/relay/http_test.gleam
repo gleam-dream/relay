@@ -1430,6 +1430,33 @@ pub fn a_caller_at_its_limit_gets_429_while_another_is_served_test() {
   later.status |> should.equal(200)
 }
 
+/// The tool may have done its work, so the answer is a failure of the work and
+/// not a refusal of the request: a client then reports the call as in doubt.
+pub fn an_endpoint_that_stops_during_a_call_answers_500_test() -> Nil {
+  let entered = process.new_subject()
+  let handler = caller_endpoint(entered) |> mounted
+  let #(_, results, _) = hold_call(handler, "a", entered)
+  http.stop(handler)
+  let assert Ok(answer) = process.receive(results, 2000)
+  assert answer.status == 500
+}
+
+pub fn an_endpoint_that_dies_during_a_call_answers_500_test() -> Nil {
+  let entered = process.new_subject()
+  let started = process.new_subject()
+  // The endpoint is linked to this process and ends with it.
+  let owner =
+    process.spawn_unlinked(fn() {
+      process.send(started, mounted(caller_endpoint(entered)))
+      process.sleep_forever()
+    })
+  let assert Ok(handler) = process.receive(started, 1000)
+  let #(_, results, _) = hold_call(handler, "a", entered)
+  process.kill(owner)
+  let assert Ok(answer) = process.receive(results, 2000)
+  assert answer.status == 500
+}
+
 pub fn a_crashed_request_frees_its_callers_place_test() {
   let entered = process.new_subject()
   let handler =

@@ -308,7 +308,7 @@ pub fn error_classification_test() {
   let assert client.MaybeSent =
     client.evidence(testing.error(client.ResponseTooLarge(8)))
   let assert client.Completed =
-    client.evidence(testing.error(client.HttpStatus(500, None)))
+    client.evidence(testing.error(client.HttpStatus(404, None)))
   let assert client.Completed =
     client.evidence(testing.error(client.RpcError(-32_602, "x", None)))
 
